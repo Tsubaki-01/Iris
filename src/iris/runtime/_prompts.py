@@ -19,7 +19,10 @@ def compaction_input_variables(
 def compaction_prompt_descriptions() -> dict[str, tuple[str, dict[str, Any]]]:
     """说明自然语言摘要与真实模板变量，不创建结构化输出协议。"""
     return {
-        "compaction": ("无模板变量。输出非空自然语言摘要，供后续上下文继续使用；不要求 JSON。", {}),
+        "compaction": (
+            "working_memory_enabled 表示是否启用会话工作记忆。输出非空自然语言摘要。",
+            {"working_memory_enabled": False},
+        ),
         "compaction_input": (
             "previous_summary_or_none 是旧摘要或 (none)，serialized_history 是本批已提交历史。"
             "输出仍是自然语言摘要，不改变程序的选材与分批规则。",

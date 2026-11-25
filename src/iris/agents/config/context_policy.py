@@ -10,10 +10,13 @@ class ContextPolicyConfig(BaseModel):
     preserve_recent_tool_groups: int = Field(default=2, ge=0)
     old_result_preview_chars: int = Field(default=512, ge=0)
     deferred_tools: bool = Field(default=False, strict=True)
+    working_memory: bool = Field(default=False, strict=True)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     @model_validator(mode="after")
-    def _require_enabled_for_deferred(self) -> "ContextPolicyConfig":
+    def _require_enabled_for_features(self) -> "ContextPolicyConfig":
         if self.deferred_tools and not self.enabled:
             raise ValueError("deferred_tools 需要 context_policy.enabled=true")
+        if self.working_memory and not self.enabled:
+            raise ValueError("working_memory 需要 context_policy.enabled=true")
         return self

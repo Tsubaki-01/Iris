@@ -16,6 +16,7 @@ from opentelemetry import trace
 from ..command.models import CommandStopReceipt, CommandStopSlot
 from ..context import ContextBuildOutput, ContextBuildScope, ContextSnapshot
 from ..context.source import render_context_snapshot
+from ..context.working_memory import read_working_memory, render_working_memory
 from ..exceptions import (
     HITLCheckpointInvalidError,
     IrisAPIConnectionError,
@@ -1279,7 +1280,8 @@ class AgentRuntime:
             todo_snapshot: TodoSnapshot | None = None
             source = self.environment.context_source
             todo_enabled = self.environment.agent_config.todo.enabled
-            if source is not None or todo_enabled:
+            working_memory_enabled = self.environment.agent_config.context_policy.working_memory
+            if source is not None or todo_enabled or working_memory_enabled:
                 budget = asyncio.timeout(remaining)
                 try:
                     async with budget:
@@ -1292,6 +1294,25 @@ class AgentRuntime:
                                     step_index=cursor.step_index,
                                     workspace_root=self.environment.workspace_root,
                                     run_input=data_text(activation.run_input),
+                                )
+                            )
+                        if working_memory_enabled:
+                            if any(
+                                item.key == "iris.working_memory"
+                                for item in context_snapshot.contributions
+                            ):
+                                raise IrisContextError(
+                                    "context_source 占用了保留 key iris.working_memory"
+                                )
+                            memory = await asyncio.to_thread(
+                                read_working_memory,
+                                self.environment.workspace_root,
+                                activation.session_id,
+                            )
+                            context_snapshot = ContextSnapshot(
+                                (
+                                    *context_snapshot.contributions,
+                                    render_working_memory(memory, self.environment.prompt_snapshot),
                                 )
                             )
                         if todo_enabled:
@@ -1786,7 +1807,15 @@ class AgentRuntime:
                 boundary="compaction_operation",
                 documents=prompt_snapshot.source_documents(),
             )
-            system_prompt = render_prompt(prompt_snapshot, "compaction", {}).strip()
+            system_prompt = render_prompt(
+                prompt_snapshot,
+                "compaction",
+                {
+                    "working_memory_enabled": (
+                        self.environment.agent_config.context_policy.working_memory
+                    )
+                },
+            ).strip()
             previous = snapshot.compaction
             summary = previous.summary if previous is not None else None
             start = previous.covered_message_count if previous is not None else 0

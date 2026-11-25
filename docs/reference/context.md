@@ -75,6 +75,7 @@ ContextSnapshot(contributions=())
 | `preserve_recent_tool_groups` | `2` | 非负整数，保留近期完整工具组不做旧正文裁剪 |
 | `old_result_preview_chars` | `512` | 非负整数，旧结果预览的字符额度，`0` 只保留说明与引用 |
 | `deferred_tools` | `false` | 启用工具按需披露；要求 enabled 为 true |
+| `working_memory` | `false` | 注册会话工作记忆更新工具并在每步注入完整当前状态；要求 enabled 为 true |
 
 Goal 和 Todo 的每步投影也要求 `context_policy.enabled=true`。不要把关闭回读当作关闭所有上下文组织或关闭自动摘要。
 
@@ -106,6 +107,31 @@ Goal 和 Todo 的每步投影也要求 `context_policy.enabled=true`。不要把
 返回 `ContextSearchPage(matches, next_after, has_more)`，命中含 ref、role、tool_name、snippet。即使 matches 为空，只要 has_more 为 true，仍可用 next_after 继续扫描。找到线索后，再用 `context_read` 展开原文。
 
 SDK 类型和 `ContextAccessPort.read(session_id, params, workspace_root)` / `search(session_id, params)` 契约位于 [context_access.py](../../src/iris/tools/context_access.py)；完整应用由 Runner 提供端口，工具本身不持有 lifecycle store。
+
+## 会话工作记忆
+
+`context_policy.working_memory: true` 自动注册 `update_working_memory`。
+工具属于 `context` 组，声明 WRITE 能力并始终披露，采用现有写权限策略。
+参数 `changes` 为非空操作列表。
+
+| 操作 | 参数 | 行为 |
+| --- | --- | --- |
+| `add` | `text` | 新增条目，程序生成稳定 ID |
+| `replace` | `id`、`text` | 替换对应条目的正文 |
+| `remove` | `id` | 删除对应条目 |
+
+每个 session 在 workspace 的 `.iris/working-memory/<session_id 的 UTF-8 十六进制编码>.json`
+保存一份 `{"items":[{"id":"m1","text":"用户要求报告使用中文"}]}`。
+整批修改完成后一次替换文件。成功返回“工作记忆已更新。”，失败返回具体原因并保留原文件。
+文件缺失表示空表，已有文件解析失败则报告 context 错误。
+
+Runtime 在每个获准模型步骤读取文件，通过必选的 `iris.working_memory` 快照注入全部条目
+及维护规则。该 key 为内置保留键。新增 ID 随下一步快照提供，删空后仍显示空表提示。
+相同 workspace 和 session 的后续 Run 继续使用文件，新 session 从空表开始。
+
+`working_memory_context` 模板接收 `items`，随 runtime 构造时的 prompt snapshot 固定。
+压缩模板接收 `working_memory_enabled`，启用时保留历史经过、理由和未完成请求，
+当前已保存的信息由每步工作记忆提供。已有项目的 `compaction.j2` 可按此变量更新对应规则。
 
 ## 压缩预算
 
@@ -140,6 +166,7 @@ SDK 类型和 `ContextAccessPort.read(session_id, params, workspace_root)` / `se
 | 用途 | ID |
 | --- | --- |
 | 压缩 | `compaction`、`compaction_input` |
+| 会话工作记忆 | `working_memory_context` |
 | 长期记忆 | `memory_context`、`memory_flush`、`memory_dream`、`memory_overview`、`memory_recall_instruction` |
 | Goal / Todo | `goal_context`、`goal_continuation`、`todo_context`、`todo_reminder` |
 | Skill / 工具发现 | `skill_catalog_usage`、`tool_discovery_instruction` |

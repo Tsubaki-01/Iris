@@ -26,6 +26,25 @@ before_current_input:
 
 同一 section 的 slot 按 `order`，再按 `name` 排序。值越小越靠前。默认渲染保留结构，也可以设置 section 的 Jinja `template`；具体格式、字符上限与模板路径见[Context 参考](../reference/context.md)。
 
+## 用工作记忆保留会话中的当前信息
+
+在 `agent.yaml` 中启用以下配置。
+
+```yaml
+context_policy:
+  working_memory: true
+```
+
+随后可以告诉 Agent“这个任务暂不做实验”。主模型判断需要持续保留时，通过
+`update_working_memory` 写入会话 JSON 文件。之后说“本地实验可以跑了，线上先别跑”，
+主模型可修改同一条目。每个模型步骤会看到文件中的最新状态，历史压缩后也继续读取这份文件。
+
+主模型更新时会按维护提示合并重复信息、替换旧状态并清理失效内容。工具成功返回简短确认，
+更新后的正文和新增 ID 在下一步快照中出现。工具沿用写权限设置，`permissions.writes`
+为 `confirm` 时通过现有人工确认流程执行。
+
+文件格式、工具参数和模板变量见[会话工作记忆参考](../reference/context.md#会话工作记忆)。
+
 ## 当前状态通过 ContextSource 提供
 
 假设你的宿主有“当前打开的文件”。它不是用户的新指令，也不适合每次改变就追加一条永久历史。可以在每个模型步骤前返回一份完整快照。

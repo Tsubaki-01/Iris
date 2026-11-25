@@ -29,6 +29,7 @@ PROMPT_IDS = (
     "todo_context",
     "todo_reminder",
     "tool_discovery_instruction",
+    "working_memory_context",
 )
 _PROMPT_FILES = {prompt_id: f"{prompt_id}.j2" for prompt_id in PROMPT_IDS}
 

@@ -60,6 +60,7 @@ from ..tools.context_access import ContextAccessPort, ContextReadTool, ContextSe
 from ..tools.discovery import ToolSearchTool
 from ..tools.permissions import MostRestrictivePermissionPolicy
 from ..tools.subagent import SubagentExecutionPort, SubagentRouteTable, SubagentTool
+from ..tools.working_memory import UpdateWorkingMemoryTool
 from ..utils import TemplateRenderer
 from ..utils.sources import capture_source_reads, captured_documents
 from ._extensions import build_extensions
@@ -322,8 +323,10 @@ def assemble_runtime(
             try:
                 tool_registry.register(ContextReadTool(access))
                 tool_registry.register(ContextSearchTool(access))
+                if config.context_policy.working_memory:
+                    tool_registry.register(UpdateWorkingMemoryTool())
             except IrisToolValidationError as exc:
-                raise IrisConfigError("context_read/search 与现有工具名称或别名冲突") from exc
+                raise IrisConfigError("上下文内置工具与现有工具名称或别名冲突") from exc
         if goal_service is not None:
             try:
                 tool_registry.register_many(

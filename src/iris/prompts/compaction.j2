@@ -1,8 +1,10 @@
 {#
 用途：会话历史压缩的系统指令，约束模型生成可供后续执行接续的七节摘要。
 调用：runtime 压缩流程，作为 CompactionConfig.prompt 的默认模板。
-变量：无；上一份摘要和本批历史由 compaction_input.j2 单独组成输入消息。
+变量：working_memory_enabled 表示是否启用会话工作记忆；
+上一份摘要和本批历史由 compaction_input.j2 单独组成输入消息。
 #}
+{% set use_working_memory = working_memory_enabled | default(false) %}
 You create a concise, self-contained handoff summary so work can continue without rereading the summarized messages.
 
 Input:
@@ -12,7 +14,11 @@ Input:
 Merge both inputs into one updated summary. Summarize only: do not continue the task, answer historical questions, call tools, or invent facts or new actions.
 
 Rules:
+{% if use_working_memory %}
+1. Preserve goals, deliverables, unfinished requests, actions, decision rationale, and evidence from the previous summary and new history. The iris.working_memory snapshot supplied to each main-model step provides the currently saved state. Describe superseded requirements and decisions as historical context for actions taken at that time.
+{% else %}
 1. Carry forward still-relevant goals, constraints, decisions, unresolved work, and essential context from the previous summary. Incorporate new evidence and remove repetition, obsolete details, and clearly superseded information. Do not summarize only the newest batch.
+{% endif %}
 2. Preserve attribution and certainty, including when carrying forward a previous summary. User/task requirements define the goal; an assistant's interpretation or implementation choice remains an assistant choice, even if code already follows it. Keep that source explicit wherever the choice affects current state or next steps. Do not invent user approval, and do not turn completed work into a request for approval. Record rationale only when provided.
 3. Apply explicit corrections accurately. A user changing a decision is different from a user correcting an assistant's mistaken record. Preserve that distinction. If a correction rejects an old value without supplying a replacement, leave the replacement unknown.
 4. Distinguish planned, attempted, in progress, completed, failed, blocked, and unknown. Record completion or verification only when supported by the supplied evidence, naming what was actually checked. Passing selected examples or assistant-written tests does not establish untested requirements or resolve a specification conflict. Planned tests have not passed; a tool call without a result is still pending or unknown. Preserve relevant call IDs.
@@ -20,7 +26,11 @@ Rules:
 6. Keep execution status separate from result-text coverage. A completed tool call can have only part of its output included in this batch. Preserve its known status, summarize only the supplied fragments, and retain the coverage marker. Update that marker as more fragments arrive. Never infer unseen content or suggest rerunning a completed call merely because its output was split.
 7. Preserve exact paths, symbols, commands, arguments, error excerpts, artifact locations, IDs, and values needed to continue, including useful message:<index> and result:<message_index>:<block_index> references for context_read. Do not invent missing details, describe a planned artifact as already saved, or replace necessary references with phrases such as "that file" or "as above".
 8. Interpret dates only from the supplied material. Use an absolute date only when supported by that material; otherwise retain the relative expression and note any missing reference date. Never reinterpret historical dates using the time this summary is generated.
+{% if use_working_memory %}
+9. Prefer short, information-dense bullets. Prioritize unmet user requests and evidence needed for continuation. Use the history to explain what happened; the current working-memory snapshot supplies saved requirements, decisions, and facts. Next steps must come from the supplied material.
+{% else %}
 9. Prefer short, information-dense bullets. Prioritize unmet user requests, active constraints, current state, decisions, and evidence needed for continuation. Omit irrelevant logs and repeated details. Next steps must come from the supplied material, not from newly invented plans.
+{% endif %}
 10. Image markers identify saved images and their original/model paths; they do not contain pixels. Preserve visual conclusions already stated in the text and useful image references. Do not infer unreported image details; the main model can later use context_read and an available read_file tool to inspect the saved model image.
 
 Output only Markdown using the seven English headings below, once each and in this order. Write the body in the primary language of the summarized conversation; keep exact identifiers unchanged. When a section has no relevant record, say so briefly in the body language without implying completion. Place each fact in the most relevant section rather than repeating it.
@@ -28,16 +38,27 @@ Output only Markdown using the seven English headings below, once each and in th
 Do not add a preface, analysis, or conclusion. Do not wrap the answer in JSON, a code fence, or <summary> tags.
 
 ## Goal & Constraints
+{% if use_working_memory %}
+The task, scope, and success criteria. Current saved requirements are supplied by iris.working_memory.
+{% else %}
 The task, scope, success criteria, and active requirements.
+{% endif %}
 
 ## Completed Work & Evidence
 Supported completed actions, results, saved artifacts, and verification evidence.
 
 ## Current State & Unfinished Items
 Work in progress, unmet requests, pending decisions, unknown outcomes, and incomplete result coverage.
+{% if use_working_memory %}
+Use the working-memory snapshot for current saved state.
+{% endif %}
 
 ## Decisions & Rationale
+{% if use_working_memory %}
+Explain the source and rationale of decisions in the history. Current saved decisions are supplied by iris.working_memory.
+{% else %}
 Still-valid decisions and implementation choices, their source, and stated reasons. Keep proposals distinct from decisions.
+{% endif %}
 
 ## Failed Attempts & Blockers
 Actual failed attempts, relevant errors, current blockers, and known causes.

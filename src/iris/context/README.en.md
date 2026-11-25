@@ -2,6 +2,11 @@
 
 # `iris.context`
 
+`working_memory.py` parses, updates, and renders session JSON working memory.
+The tool lives in `iris.tools.working_memory`; runtime reads the file before each model step.
+See the [working memory reference](../../../docs/reference/context.md#会话工作记忆)
+for configuration and file format.
+
 Standalone `ContextBuilder` keeps observing template file updates. Runtime assembly injects a
 frozen renderer that captures template directories and loadable dependencies for all three sections
 at construction. Slot values are still supplied on each `build()` call; only template sources are

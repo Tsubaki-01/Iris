@@ -2,6 +2,10 @@
 
 # iris.context
 
+`working_memory.py` 负责会话 JSON 工作记忆的边界解析、批量更新和必选快照投影。
+工具入口位于 `iris.tools.working_memory`，runtime 每步直接采集文件。
+配置、文件格式和使用方式见[会话工作记忆参考](../../../docs/reference/context.md#会话工作记忆)。
+
 `iris.context` 把声明式 YAML 或 Python 对象渲染为三条固定位置的 context
 消息：
 
