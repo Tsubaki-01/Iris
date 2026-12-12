@@ -82,7 +82,7 @@ async def test_reopened_host_processes_pending_observation_with_current_budget(
         await coordinator.prepare()
         await asyncio.wait_for(first_probe.wait(), 2)
         async with asyncio.timeout(2):
-            while coordinator._task is not None:
+            while coordinator._memory.task is not None:
                 await asyncio.sleep(0)
         if budget == 1:
             assert len(cycles) == 1 and not provider.requests
@@ -163,7 +163,7 @@ async def test_pending_observation_resumes_after_lifecycle_only_waiting_recovery
         await coordinator.prepare()
         await asyncio.wait_for(first_probe.wait(), 2)
         async with asyncio.timeout(2):
-            while coordinator._task is not None:
+            while coordinator._memory.task is not None:
                 await asyncio.sleep(0)
         assert provider.requests == []
         before = reopened.store.read_learning_readiness("project")

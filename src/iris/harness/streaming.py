@@ -1,132 +1,115 @@
-"""Harness live plane 的 trusted fact 与 publisher 合同。
-
-本模块只桥接同进程 typed facts，不分配 live cursor，也不执行 fan-out。
-
-Example:
-    sink = _RuntimeLiveSink(publisher.publish)
-"""
-
-# region imports
+"""同进程的流式事件及发布接口。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ..goal.models import GoalChanged
 from ..lifecycle import RunErrorInfo, RunEvent
 from ..lifecycle.history import RunLineage
 from ..runtime import RuntimeEventSink, RuntimeStreamEvent
-from .control import SessionControlSnapshot
-from .maintenance_models import MaintenanceChanged
-from .session_manager import SubmissionEvent
+from .maintenance import MaintenanceChanged
 
-# endregion
+if TYPE_CHECKING:
+    from .session_manager import SubmissionEvent
 
 
 @dataclass(frozen=True, slots=True)
 class SessionSubmissionEvent:
-    """为 process-local submission event 补充 trusted session identity。
-
-    Attributes:
-        session_id (str): Bound manager 已验证的 session identity。
-        event (SubmissionEvent): 原 public submission event。
-    """
-
+    """为输入事件附上所属会话。"""
     session_id: str
     event: SubmissionEvent
 
-
-@dataclass(frozen=True, slots=True)
-class SessionControlChanged:
-    """Manager 已原子替换的完整控制视图，必须作为 critical 事件传送。"""
-
-    snapshot: SessionControlSnapshot
-
-
 @dataclass(frozen=True, slots=True)
 class CommandCleanupFailed:
-    """本次异步执行环境清理失败，run 仍等待结算而非 durable terminal。"""
-
+    """执行环境清理失败，Run 仍等待结算。"""
     run_id: str
     session_id: str
     error: RunErrorInfo
 
-
 @dataclass(frozen=True, slots=True)
 class SubagentLinked:
-    """Admission 已确认的持久 child 关系。"""
-
+    """子任务准入时已提交的父子关系。"""
     lineage: RunLineage
 
 
 type UnscopedLiveFact = (
-    RuntimeStreamEvent
-    | RunEvent
-    | SessionSubmissionEvent
-    | CommandCleanupFailed
-    | GoalChanged
-    | SessionControlChanged
-    | SubagentLinked
-    | MaintenanceChanged
+    RuntimeStreamEvent | RunEvent | SessionSubmissionEvent | CommandCleanupFailed
+    | GoalChanged | SubagentLinked | MaintenanceChanged
 )
-
 
 @dataclass(frozen=True, slots=True)
 class LineagedLiveFact:
     """原事实及固定 lineage；不改写原 run/session 身份。"""
-
     fact: UnscopedLiveFact
     lineage: RunLineage
 
 
 type LiveFact = UnscopedLiveFact | LineagedLiveFact
 
-
 class LivePublisher(Protocol):
-    """同步接收 harness live fact 的最小协议。"""
-
+    """同步接收运行或会话事件。"""
     def publish(self, fact: LiveFact) -> None:
-        """发布一条 trusted fact。
+        """发布一条事件。"""
 
-        Args:
-            fact (LiveFact): Runtime、durable 或 submission fact。
-        """
-
-
+@dataclass(frozen=True, slots=True)
 class _RuntimeLiveSink(RuntimeEventSink):
     """把 runtime sink 调用直接委托给 harness publisher。"""
-
-    def __init__(self, publish: Callable[[LiveFact], None]) -> None:
-        self._publish = publish
+    publish: Callable[[LiveFact], None]
 
     def emit(self, event: RuntimeStreamEvent) -> None:
         """把 runtime live event 原样发布。"""
-        self._publish(event)
+        self.publish(event)
 
-
+@dataclass(frozen=True, slots=True)
 class _LineagePublisher:
     """Child 借用的 publisher，在发布时补充已固定的关系。"""
-
-    def __init__(self, publisher: LivePublisher, lineage: RunLineage) -> None:
-        self._publisher = publisher
-        self.lineage = lineage
+    publisher: LivePublisher
+    lineage: RunLineage
 
     def publish(self, fact: LiveFact) -> None:
         """嵌套 child 已携带自身关系时原样转交。"""
-        self._publisher.publish(
+        self.publisher.publish(
             fact if isinstance(fact, LineagedLiveFact) else LineagedLiveFact(fact, self.lineage)
         )
 
+logger = logging.getLogger(__name__)
 
-__all__ = [
-    "RunLineage",
-    "SubagentLinked",
-    "LineagedLiveFact",
-    "CommandCleanupFailed",
-    "LiveFact",
-    "LivePublisher",
-    "SessionSubmissionEvent",
-    "SessionControlChanged",
-]
+class RunEventObserver(Protocol):
+    """接收已经由权威 store 提交的 ordered run event。"""
+    async def on_event(self, event: RunEvent) -> None:
+        """处理一个不可变 committed event。"""
+
+class _RunEventCollector:
+    """供 runner 与 commit port 共享的唯一事件去重 owner。"""
+    def __init__(self, callback: Callable[[RunEvent], None] | None = None) -> None:
+        self.events: list[RunEvent] = []
+        self._keys: set[tuple[str, int]] = set()
+        self._delivery_offset = 0
+        self._callback = callback
+
+    def take_pending_events(self) -> list[RunEvent]:
+        """把尚未交给异步 observer 的部分移交一次，重试不重送旧批次。"""
+        pending = self.events[self._delivery_offset :]
+        self._delivery_offset = len(self.events)
+        return pending
+
+    def record(self, events: Sequence[RunEvent], *, relay: bool = True) -> None:
+        """仅检查本批事件的键，并在首次收集时隔离执行同步回调。"""
+        for event in events:
+            key = (event.run_id, event.sequence)
+            if key in self._keys:
+                continue
+            self._keys.add(key)
+            self.events.append(event)
+            if relay and self._callback is not None:
+                try:
+                    self._callback(event)
+                except Exception:
+                    logger.exception(
+                        "durable event callback 处理失败",
+                        extra={"run_id": event.run_id, "sequence": event.sequence},
+                    )

@@ -6,14 +6,14 @@ from uuid import uuid4
 import pytest
 
 from iris.exceptions import IrisRunPersistenceError, IrisRunRecoveryError
-from iris.harness import _recovery_files as files_module
-from iris.harness._recovery_files import (
+from iris.harness import recovery_point as files_module
+from iris.harness.recovery_point import (
+    LatestSnapshot,
     SnapshotStorage,
     archive_workspace,
     restore_database,
     restore_workspace,
 )
-from iris.harness.recovery_models import LatestSnapshot
 
 from .test_recovery_models import manifest
 

@@ -16,7 +16,7 @@ from iris.exceptions import (
 )
 from iris.harness import AgentRunner
 from iris.harness._commit_port import StoreRuntimeCommitPort
-from iris.harness._events import _RunEventCollector
+from iris.harness.streaming import _RunEventCollector
 from iris.lifecycle import (
     AgentRunOptions,
     AgentRunRequest,

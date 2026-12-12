@@ -9,7 +9,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from iris.agents import AgentConfig
 from iris.exceptions import IrisConfigError
-from iris.harness.evolution import build_project_evolution_binding
+from iris.harness import build_project_evolution_binding
 from iris.message import LLMRequest, LLMResponse, Msg
 from iris.observability import AgentObservabilityConfig, ObservabilityExportConfig
 from iris.observability.service import Observability

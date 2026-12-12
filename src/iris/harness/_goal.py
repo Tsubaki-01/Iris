@@ -4,34 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, cast
 
 from ..agents import AgentConfig
 from ..exceptions import IrisConfigError, IrisGoalConflictError, IrisGoalStateError
+from ..goal import models as gm
 from ..goal.driver import GoalDriver
-from ..goal.models import (
-    GoalAdmission,
-    GoalChanged,
-    GoalContinuationIntent,
-    GoalControlDisposition,
-    GoalControlResult,
-    GoalCreateInput,
-    GoalEditInput,
-    GoalProcessState,
-    GoalReason,
-    GoalSnapshot,
-    GoalStatus,
-    GoalView,
-)
 from ..goal.service import GoalService
 from ..goal.session import GoalSession
 from ..hitl import InteractionStatus
 from ..lifecycle import AgentRunOptions, RunErrorInfo, RunEvent, RunEventKind, RunPhase, RunResult
 from ..runtime import RuntimeCursor
 from ..runtime.runtime import _normalize_run_error
-from ._recovery_admission import recovery_internal_operation, recovery_operation
+from .recovery_point import recovery_internal_operation, recovery_operation
 
 if TYPE_CHECKING:
     from .recovery_point import RootRecoveryCoordinator
@@ -39,7 +25,6 @@ if TYPE_CHECKING:
     from .streaming import CommandCleanupFailed
 
 logger = logging.getLogger(__name__)
-
 
 def validate_goal_options(config: AgentConfig, options: AgentRunOptions) -> None:
     """在创建、编辑或模型恢复入口检查最终工具策略。"""
@@ -49,12 +34,11 @@ def validate_goal_options(config: AgentConfig, options: AgentRunOptions) -> None
             "Goal 自动运行需要 include_tools=true 且 tool_choice 为 auto 或未指定"
         )
 
-
 class _GoalControl:
     """由 manager 持有；只在其锁内准入，异步准备留在锁外。"""
-
     def __init__(self, manager: SessionManager, service: GoalService) -> None:
         self.manager = manager
+        self.session_id = manager._session_id
         self.runner = manager._runner
         self.service = service
         self.driver = GoalDriver()
@@ -64,8 +48,6 @@ class _GoalControl:
         self._intent_task: asyncio.Task[None] | None = None
         self._pending_resume: tuple[str, str | None] | None = None
         self._resume_arming: asyncio.Task[RunResult] | None = None
-        self._fact_callback = self.on_fact
-        self.runner._register_session_fact_callback(manager._session_id, self._fact_callback)
         self.runner._goal_state_readers[manager._session_id] = self.process_state
         self.api = GoalSession(service, self)
 
@@ -74,95 +56,82 @@ class _GoalControl:
         """Goal mutation 与普通输入共用 root 保存准入。"""
         return self.runner._recovery
 
-    def process_state(self) -> GoalProcessState:
+    def process_state(self) -> gm.GoalProcessState:
         """提供只读进程状态，不启动或结算执行。"""
-        return GoalProcessState(armed_goal_id=self.driver.armed_goal_id, error=self.error)
+        return gm.GoalProcessState(armed_goal_id=self.driver.armed_goal_id, error=self.error)
 
-    async def get(self) -> GoalView:
+    async def get(self) -> gm.GoalView:
         """读取统一视图，不推进状态。"""
         async with self.manager._lock:
             self.manager._require_open()
-            return self.service.get_view(self.manager._session_id)
+            return self.service.get_view(self.session_id)
 
     @recovery_operation
-    async def create(self, input_data: GoalCreateInput) -> GoalControlResult:
+    async def create(self, input_data: gm.GoalCreateInput) -> gm.GoalControlResult:
         """保存显式目标后允许本 manager 自动推进。"""
         async with self.manager._lock:
             self.manager._require_open()
             await self.manager._reconcile_locked()
-            goal = self.service.create_validated(self.manager._session_id, input_data)
-            self.driver.arm(goal.goal_id)
-            self.error = None
+            goal = self.service.create_validated(self.session_id, input_data)
+            self._arm(goal.goal_id)
             self.schedule_locked()
             return self._result("scheduled")
 
-    @contextmanager
-    def _stopped_mutation(self) -> Iterator[None]:
-        """在准入锁内停止自动推进，并在变更失败时发布错误。"""
-        self.manager._require_open()
-        self.disarm()
-        try:
+    @recovery_operation
+    async def _change(self, mutation: Callable[[], object]) -> gm.GoalControlResult:
+        async with self.manager._lock:
+            self.manager._require_open()
+            self.disarm()
             self.reconcile_locked()
-            yield
-            self.error = None
-        except Exception as exc:
-            self.fail(exc)
-            raise
-
-    @recovery_operation
-    async def edit(self, input_data: GoalEditInput) -> GoalControlResult:
-        """在同一准入锁内读取版本并编辑，暂停后续轮次。"""
-        async with self.manager._lock:
-            with self._stopped_mutation():
-                self.service.edit_validated(self._current().ref, input_data)
+            try:
+                mutation()
+                self.error = None
+            except Exception as exc:
+                self.fail(exc)
+                raise
             return self._result("stopped")
 
-    async def pause(self, reason: GoalReason) -> GoalControlResult:
-        """暂停目标，不取消已准入 Run。"""
-        return await self._stop(reason, complete=False)
+    async def edit(self, input_data: gm.GoalEditInput) -> gm.GoalControlResult:
+        """编辑并停止自动推进。"""
+        return await self._change(
+            lambda: self.service.edit_validated(self._current().ref, input_data)
+        )
 
-    async def complete(self, reason: GoalReason) -> GoalControlResult:
-        """接受用户完成决定，不取消已准入 Run。"""
-        return await self._stop(reason, complete=True)
+    async def pause(self, reason: gm.GoalReason) -> gm.GoalControlResult:
+        """暂停后续轮次。"""
+        return await self._change(lambda: self.service.pause(self._current().ref, reason=reason))
 
-    @recovery_operation
-    async def _stop(self, reason: GoalReason, *, complete: bool) -> GoalControlResult:
-        async with self.manager._lock:
-            with self._stopped_mutation():
-                goal = self._current()
-                if complete:
-                    self.service.complete(goal.ref, reason=reason)
-                else:
-                    self.service.pause(goal.ref, reason=reason)
-            return self._result("stopped")
+    async def complete(self, reason: gm.GoalReason) -> gm.GoalControlResult:
+        """接受用户完成决定。"""
+        return await self._change(lambda: self.service.complete(self._current().ref, reason=reason))
 
-    @recovery_operation
-    async def clear(self) -> GoalControlResult:
-        """清除当前选择，保留旧 Run 及其绑定。"""
-        async with self.manager._lock:
-            with self._stopped_mutation():
-                current = self.service.get_current(self.manager._session_id)
-                self.service.clear(
-                    self.manager._session_id, expected=None if current is None else current.ref
-                )
-            return self._result("stopped")
+    async def clear(self) -> gm.GoalControlResult:
+        """撤销当前选择，保留历史。"""
+        def clear_current() -> None:
+            goal = self.service.get_current(self.session_id)
+            self.service.clear(self.session_id, expected=goal.ref if goal else None)
+        return await self._change(clear_current)
+
+    def _arm(self, goal_id: str) -> None:
+        self.driver.arm(goal_id)
+        self.error = None
 
     @recovery_operation
-    async def resume(self, *, expected_activation_id: str | None = None) -> GoalControlResult:
+    async def resume(self, *, expected_activation_id: str | None = None) -> gm.GoalControlResult:
         """显式接手原 Run；空闲时才允许创建下一轮。"""
         async with self.manager._lock:
             self.manager._require_open()
             abnormal = self.reconcile_locked()
             await self.manager._reconcile_locked()
             goal = self._current()
-            if abnormal or goal.status is GoalStatus.COMPLETED:
+            if abnormal or goal.status is gm.GoalStatus.COMPLETED:
                 self.disarm()
                 return self._result("stopped")
-            run_id = self.service.store.load_session_lane(self.manager._session_id)
+            run_id = self.service.store.load_session_lane(self.session_id)
             if run_id is None:
                 goal = self.service.resume(goal.ref)
                 self.error = None
-                if goal.status is GoalStatus.ACTIVE:
+                if goal.status is gm.GoalStatus.ACTIVE:
                     self.driver.arm(goal.goal_id)
                     self.schedule_locked()
                     return self._result("scheduled")
@@ -172,16 +141,14 @@ class _GoalControl:
             if binding is None or binding.goal_id != goal.goal_id:
                 self.disarm()
                 return self._result("occupied")
-            run = self.runner.store.load_run(run_id)
-            assert run is not None
+            run = self.runner._load_run_record(run_id)
             task = self.manager._current_task
             if self.manager._current_run_id == run_id and task is not None and not task.done():
                 self.service.resume(goal.ref)
                 if run_id not in self.runner._active and run.phase is RunPhase.ACTIVE:
                     self._resume_arming = task
                     return self._result("scheduled")
-                self.driver.arm(goal.goal_id)
-                self.error = None
+                self._arm(goal.goal_id)
                 return self._result("waiting" if run.phase is RunPhase.WAITING else "running")
             cleanup_pending = run_id in self.runner._command_lifecycle.pending
             if (
@@ -199,30 +166,25 @@ class _GoalControl:
                     return self._result("scheduled")
             self.manager._current_run_id = run_id
             self.runner._command_lifecycle.register_deadline(run, self.runner._command_target)
-            view = self.service.get_view(self.manager._session_id)
             now = self.runner._now()
-            interaction = view.interaction
-            deadline = run.options.limits.deadline_at
+            interaction = self.service.get_view(self.session_id).interaction
             pending_answer = (
                 run.phase is RunPhase.WAITING
                 and interaction is not None
                 and interaction.status is InteractionStatus.PENDING
                 and (interaction.expires_at is None or interaction.expires_at > now)
-                and (deadline is None or deadline > now)
-                and run.cancellation_requested_at is None
+                and self.runner._stop_reason(run, now) is None
                 and not cleanup_pending
             )
             if pending_answer:
                 self.service.resume(goal.ref)
-                self.driver.arm(goal.goal_id)
-                self.error = None
+                self._arm(goal.goal_id)
                 return self._result("waiting")
             self.disarm()
             self.service.resume(goal.ref)
             task, started = self.manager._create_recovery_task_locked(
                 run_id, expected_activation_id
             )
-            self.manager._refresh_control(run=self.runner.get_run(run_id))
             self._resume_arming = task
             goal_id = goal.goal_id
         # 原 Run 已有持久身份；等待准备/注册期间仍允许 pause、interrupt 与 close 取锁。
@@ -237,7 +199,7 @@ class _GoalControl:
                 return self._result("stopped")
             await self.manager._reconcile_locked()
             self.schedule_locked()
-            view = self.service.get_view(self.manager._session_id)
+            view = self.service.get_view(self.session_id)
             if view.run is not None:
                 return self._result("waiting" if view.run.phase is RunPhase.WAITING else "running")
             return self._result("scheduled")
@@ -248,17 +210,16 @@ class _GoalControl:
         may_arm = self._resume_arming is task and not self.manager._closed
         if self._resume_arming is task:
             self._resume_arming = None
-        goal = self.service.get_current(self.manager._session_id)
+        goal = self.service.get_current(self.session_id)
         if (
             not may_arm
             or abnormal
             or goal is None
             or goal.goal_id != goal_id
-            or goal.status is not GoalStatus.ACTIVE
+            or goal.status is not gm.GoalStatus.ACTIVE
         ):
             return False
-        self.driver.arm(goal_id)
-        self.error = None
+        self._arm(goal_id)
         return True
 
     def reserve_successor(self, source_run_id: str) -> None:
@@ -296,14 +257,14 @@ class _GoalControl:
             self.error, self._pending_error = self._pending_error, None
             self.publish()
         try:
-            settlements = self.service.reconcile(self.manager._session_id)
-            current = self.service.get_current(self.manager._session_id)
+            settlements = self.service.reconcile(self.session_id)
+            current = self.service.get_current(self.session_id)
             abnormal = False
             for settled in settlements:
                 if current is not None and settled.binding.goal_id == current.goal_id:
                     result = self.runner.get_result(settled.binding.run_id)
                     abnormal |= result is not None and result.run.stop_reason != "completed"
-            if current is None or current.status is not GoalStatus.ACTIVE:
+            if current is None or current.status is not gm.GoalStatus.ACTIVE:
                 self.disarm()
             if settlements:
                 self.publish()
@@ -311,6 +272,15 @@ class _GoalControl:
         except Exception as exc:
             self.fail(exc)
             return True
+
+    def _candidate(self) -> gm.GoalSnapshot | None:
+        manager = self.manager
+        goal = self.service.get_current(self.session_id)
+        if (manager._closed or manager._current_run_id or manager._follow_up
+                or not self.driver.can_continue(goal)
+                or self.service.store.load_session_lane(self.session_id) is not None):
+            return None
+        return goal
 
     def schedule_locked(self) -> None:
         """只排一个可撤销操作；真正准备和准入另一次竞争 manager lock。"""
@@ -328,23 +298,14 @@ class _GoalControl:
         if error is not None:
             self.fail(error)
             return
-        goal = self.service.get_current(manager._session_id)
-        if (
-            not self.driver.can_continue(goal)
-            or manager._current_run_id is not None
-            or manager._pending.peek_follow_up() is not None
-            or self.service.store.load_session_lane(manager._session_id) is not None
-        ):
+        goal = self._candidate()
+        if goal is None:
             self.cancel_candidate()
             return
-        if any(not task.done() for task in manager._managed_tasks):
-            # 用户输入仍沿用既有 terminal 准入；自动轮等旧完整调用退出再接手。
+        if (any(not task.done() for task in manager._managed_tasks)
+                or self.runner._hook_lifecycle.has_pending(self.session_id)
+                or (self._intent_task and not self._intent_task.done())):
             return
-        if self.runner._hook_lifecycle.has_pending(manager._session_id):
-            return
-        if self._intent_task is not None and not self._intent_task.done():
-            return
-        assert goal is not None
         intent = self.driver.intent or self.driver.offer(None, goal.goal_id, manager._new_run_id())
         if manager._event_buffer is not None and not manager._event_buffer.try_register_run(
             intent.run_id, after_sequence=0
@@ -369,41 +330,27 @@ class _GoalControl:
 
     @recovery_internal_operation
     async def _retry_resume(self, expected: str | None) -> None:
-        try:
-            await self.resume(expected_activation_id=expected)
-        except Exception as exc:
-            self.fail(exc)
+        await self.resume(expected_activation_id=expected)
 
     @recovery_internal_operation
-    async def _start_intent(self, intent: GoalContinuationIntent) -> None:
+    async def _start_intent(self, intent: gm.GoalContinuationIntent) -> None:
         manager = self.manager
         admitted = False
         execution: asyncio.Task[RunResult | None] | None = None
 
-        async def admit() -> tuple[GoalAdmission, RuntimeCursor] | None:
+        async def admit() -> tuple[gm.GoalAdmission, RuntimeCursor] | None:
             nonlocal admitted
             async with manager._lock:
-                goal = self.service.get_current(manager._session_id)
-                if (
-                    manager._closed
-                    or self.driver.intent is not intent
-                    or not self.driver.can_continue(goal)
-                    or manager._current_run_id is not None
-                    or manager._pending.peek_follow_up() is not None
-                    or self.service.store.load_session_lane(manager._session_id) is not None
-                    or self.runner._hook_lifecycle.has_pending(manager._session_id)
-                ):
+                goal = self._candidate()
+                if (goal is None or self.driver.intent is not intent
+                        or self.runner._hook_lifecycle.has_pending(self.session_id)):
                     return None
-                assert goal is not None and execution is not None
                 created = self.runner._admit_goal_start(goal.ref, run_id=intent.run_id)
                 admitted = True
                 self.driver.consume()
                 self._intent_task = None
-                manager._current_run_id = intent.run_id
                 task = cast(asyncio.Task[RunResult], execution)
-                manager._current_task = task
-                manager._admission_started = started
-                manager._attach_settlement_callback(task, intent.run_id, submission=None)
+                manager._attach_settlement_callback(task, intent.run_id)
                 self.publish()
                 return created
 
@@ -413,12 +360,8 @@ class _GoalControl:
             started = asyncio.Event()
             execution = asyncio.create_task(
                 self.runner._start_goal_managed(
-                    goal.ref,
-                    run_id=intent.run_id,
-                    admit=admit,
-                    steering=manager._steering,
-                    durable_event_callback=manager._relay_run_event,
-                    activation_started=started,
+                    goal.ref, run_id=intent.run_id, admit=admit, steering=manager._steering,
+                    durable_event_callback=manager._relay_run_event, activation_started=started,
                 )
             )
             await manager._wait_for_admission(cast(asyncio.Task[RunResult], execution), started)
@@ -429,8 +372,6 @@ class _GoalControl:
                     await manager._reconcile_locked()
                     self.schedule_locked()
                     self.publish()
-        except asyncio.CancelledError:
-            raise
         except IrisGoalConflictError:
             async with manager._lock:
                 self.cancel_candidate()
@@ -442,13 +383,8 @@ class _GoalControl:
                     current = self.service.get_current(manager._session_id)
                     if current is not None and current.goal_id == intent.goal_id:
                         try:
-                            self.service.pause(
-                                current.ref,
-                                reason=GoalReason(
-                                    code="start_failed",
-                                    text=str(exc),
-                                ),
-                            )
+                            reason = gm.GoalReason(code="start_failed", text=str(exc))
+                            self.service.pause(current.ref, reason=reason)
                         except Exception:
                             logger.exception("Goal 启动失败后无法保存暂停状态")
                 self.fail(exc)
@@ -489,26 +425,20 @@ class _GoalControl:
         """暂停未完成目标；Run 的实际取消仍归 SessionManager。"""
         was_armed = self.driver.armed_goal_id is not None
         self.disarm()
-        goal = self.service.get_current(self.manager._session_id)
-        if goal is None or goal.status is GoalStatus.COMPLETED:
+        goal = self.service.get_current(self.session_id)
+        if goal is None or goal.status is gm.GoalStatus.COMPLETED:
             return False
-        was_active = goal.status is not GoalStatus.PAUSED
-        if goal.status is not GoalStatus.PAUSED:
-            self.service.pause(
-                goal.ref,
-                reason=GoalReason(
-                    code="user_interrupt",
-                    text=reason or "用户中断目标",
-                ),
-            )
+        was_active = goal.status is not gm.GoalStatus.PAUSED
+        if was_active:
+            notice = gm.GoalReason(code="user_interrupt", text=reason or "用户中断目标")
+            self.service.pause(goal.ref, reason=notice)
         self.publish()
         return was_active or was_armed
 
     def close_locked(self) -> None:
         """注销 manager 附着，取消尚未准入的等待，不关闭 Runner 资源。"""
         self.disarm()
-        self.runner._unregister_session_fact_callback(self.manager._session_id, self._fact_callback)
-        self.runner._goal_state_readers.pop(self.manager._session_id, None)
+        self.runner._goal_state_readers.pop(self.session_id, None)
 
     async def wait_closed(self) -> None:
         """等待本接入层的短操作收尾，不等待已分离的完整 Run。"""
@@ -520,27 +450,21 @@ class _GoalControl:
         self.error = _normalize_run_error(error)
         self.publish()
 
-    def publish(self) -> None:
+    def publish(self, view: gm.GoalView | None = None) -> None:
         """通知只投影真实状态，失败不回滚状态或驱动下一轮。"""
         try:
-            self.manager._publish_goal_changed(
-                GoalChanged(
-                    session_id=self.manager._session_id,
-                    view=self.service.get_view(self.manager._session_id),
-                )
-            )
+            view = view or self.service.get_view(self.session_id)
+            self.manager._publish(gm.GoalChanged(session_id=self.session_id, view=view))
         except Exception:
-            logger.exception("Goal 状态通知失败", extra={"session_id": self.manager._session_id})
+            logger.exception("Goal 状态通知失败", extra={"session_id": self.session_id})
 
-    def _current(self) -> GoalSnapshot:
-        goal = self.service.get_current(self.manager._session_id)
+    def _current(self) -> gm.GoalSnapshot:
+        goal = self.service.get_current(self.session_id)
         if goal is None:
             raise IrisGoalStateError("当前 session 没有 Goal")
         return goal
 
-    def _result(self, disposition: GoalControlDisposition) -> GoalControlResult:
-        self.publish()
-        return GoalControlResult(
-            view=self.service.get_view(self.manager._session_id),
-            disposition=disposition,
-        )
+    def _result(self, disposition: gm.GoalControlDisposition) -> gm.GoalControlResult:
+        view = self.service.get_view(self.session_id)
+        self.publish(view)
+        return gm.GoalControlResult(view=view, disposition=disposition)

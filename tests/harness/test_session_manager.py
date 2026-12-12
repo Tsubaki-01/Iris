@@ -19,7 +19,9 @@ from iris.harness import (
 )
 from iris.hitl import PermissionInteractionResponse
 from iris.lifecycle import (
+    AgentRunRequest,
     RunEventKind,
+    RunResult,
     RunStopReason,
 )
 from iris.message import LLMRequest, ToolUseBlock
@@ -358,7 +360,7 @@ async def test_waiting_interrupt_settles_old_run_then_starts_follow_up(tmp_path:
     assert interrupted.cancellation_requested_at is not None
     assert store.load_run(current.run_id).stop_reason is RunStopReason.CANCELLED
     run_events = [event for event in events if isinstance(event, RunEvent)]
-    assert len({(event.run_id, event.sequence) for event in run_events}) == len(run_events)
+    assert run_events == [*store.list_events(current.run_id), *store.list_events(follow_up.run_id)]
     delivered_index = next(
         index
         for index, event in enumerate(events)
@@ -540,10 +542,109 @@ async def test_stale_task_settlement_cannot_replace_new_current_owner(tmp_path: 
     await asyncio.wait_for(provider.started.wait(), timeout=1)
     new_task = manager._current_task
 
-    await manager._settle_managed_task(old_task, first.run_id, submission=None)
+    await manager._settle_managed_task(old_task, first.run_id)
 
     assert manager._current_run_id == second.run_id
     assert manager._current_task is new_task
     provider.release.set()
     await _wait_until(lambda: store.load_result(second.run_id) is not None)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_waiting_ready_follows_task_settlement_and_resume_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WAITING 已提交而旧 task 未退出时不能 resume，旧任务退出后可恢复。"""
+    registry = ToolRegistry()
+    registry.register_function(
+        lambda: "ok", name="write", description="写入", capabilities={ToolCapability.WRITE}
+    )
+    runner = AgentRunner(
+        runtime=build_runtime(
+            tmp_path,
+            registry=registry,
+            provider=StaticProvider(
+                tool_response(ToolUseBlock(id="write", name="write", input={})),
+                text_response("完成"),
+            ),
+        ),
+        store=InMemoryLifecycleStore(),
+    )
+    original = runner._start_managed
+    settling, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(request: AgentRunRequest, **kwargs: object) -> RunResult:
+        result = await original(request, **kwargs)
+        settling.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(runner, "_start_managed", delayed)
+    manager = SessionManager(runner, "waiting")
+    receipt = await manager.submit("写入")
+    await settling.wait()
+    run = runner.get_run(receipt.run_id)
+    assert run.phase is RunPhase.WAITING
+    with pytest.raises(IrisRunStateError, match="managed continuation"):
+        await manager.admit_resume(
+            interaction_id=run.pending_interaction_id,
+            response=PermissionInteractionResponse(decision="approve"),
+        )
+    release.set()
+    await _wait_until(lambda: manager._current_task is None)
+    original_resume = runner._resume_managed
+    entered, resume_release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_resume(run_id: str, **kwargs: object) -> RunResult:
+        entered.set()
+        await resume_release.wait()
+        return await original_resume(run_id, **kwargs)
+
+    monkeypatch.setattr(runner, "_resume_managed", delayed_resume)
+    result = runner.get_result(receipt.run_id)
+    resume = asyncio.create_task(
+        manager.admit_resume(
+            interaction_id=result.pending_interaction.interaction_id,
+            response=PermissionInteractionResponse(decision="approve"),
+        )
+    )
+    await entered.wait()
+    assert manager._lock.locked() and not resume.done()
+    resume_release.set()
+    await resume
+    await _wait_until(lambda: manager._current_run_id is None)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_submit_waiter_preserves_managed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """取消 HTTP 等待者后，manager 持有的任务继续执行。"""
+    provider = BlockingProvider()
+    runner = AgentRunner(
+        runtime=build_runtime(tmp_path, provider=provider), store=InMemoryLifecycleStore()
+    )
+    manager = SessionManager(runner, "cancelled-waiter")
+    original = runner._start_managed
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(request: AgentRunRequest, **kwargs: object) -> RunResult:
+        entered.set()
+        await release.wait()
+        return await original(request, **kwargs)
+
+    monkeypatch.setattr(runner, "_start_managed", blocked)
+    waiter = asyncio.create_task(manager.submit("已接纳输入"))
+    await entered.wait()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    release.set()
+    await provider.started.wait()
+    assert manager._current_task is not None and not manager._current_task.done()
+    assert runner.get_session("cancelled-waiter").messages[0].text == "已接纳输入"
+    provider.release.set()
+    await _wait_until(lambda: manager._current_run_id is None)
     await manager.close()

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -13,49 +13,18 @@ from ..command import CommandStopReceipt
 from ..exceptions import IrisCommandCleanupError
 from ..lifecycle import RunErrorInfo, RunRecord, RunResult, RunStopReason, TokenUsage
 from ..message import Msg
-from ..tools.subagent import SubagentRoute
-from ._events import _RunEventCollector
 
 if TYPE_CHECKING:
-    from ._subagent import HarnessSubagentController
     from .runner import AgentRunner
+    from .streaming import _RunEventCollector
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True, slots=True)
-class RootCommandTarget:
-    """root 自身一直存在，不因一次 activation 结束而重建。"""
-
-    runner: AgentRunner
-
-    @asynccontextmanager
-    async def open(self, run_id: str) -> AsyncIterator[AgentRunner]:
-        """借用 root runner。"""
-        yield self.runner
-
-
-@dataclass(frozen=True, slots=True)
-class ChildCommandTarget:
-    """只保存可重建 child 的路由，不保存已关闭 runner 回调。"""
-
-    controller: HarnessSubagentController
-    route: SubagentRoute
-
-    @asynccontextmanager
-    async def open(self, run_id: str) -> AsyncIterator[AgentRunner]:
-        """借用 exact live child 或为该 run 重建临时 runner。"""
-        async with self.controller.open_command_target(self.route, run_id) as runner:
-            yield runner
-
-
-type CommandTarget = RootCommandTarget | ChildCommandTarget
-
+type CommandTarget = Callable[[str], AbstractAsyncContextManager[AgentRunner]]
 
 @dataclass(slots=True)
 class PendingSettlement:
     """一次未完成结算的原意图；重试不再调用 engine。"""
-
     target: CommandTarget
     run_id: str
     activation_id: str | None
@@ -70,18 +39,14 @@ class PendingSettlement:
     initial_error: IrisCommandCleanupError | None = None
     attempt: asyncio.Task[RunResult | None] | None = None
 
-
 @dataclass(slots=True)
 class _Deadline:
     """区分尚未触发的睡眠和已经开始的结算。"""
-
     task: asyncio.Task[None] | None = None
     fired: bool = False
 
-
 class CommandLifecycle:
     """同一 root 共享 pending、期限和仅供当前 child 交接的收据。"""
-
     def __init__(self, root: AgentRunner) -> None:
         self.root = root
         self.pending: dict[str, PendingSettlement] = {}
@@ -96,13 +61,13 @@ class CommandLifecycle:
             pending.attempt = asyncio.create_task(self._attempt(pending))
             if self.root._recovery is not None:
                 self.root._recovery.track_task(pending.attempt)
-            pending.attempt.add_done_callback(_retrieve_exception)
+            pending.attempt.add_done_callback(retrieve_exception)
         return await asyncio.shield(pending.attempt)
 
     async def _attempt(self, pending: PendingSettlement) -> RunResult | None:
         """一次失败只报告一次；保留原意图供下一次显式重试。"""
         try:
-            async with pending.target.open(pending.run_id) as runner:
+            async with pending.target(pending.run_id) as runner:
                 with runner._observe_command_attempt(pending):
                     if pending.initial_error is not None:
                         error = pending.initial_error
@@ -126,8 +91,7 @@ class CommandLifecycle:
         run = self.root.store.load_run(run_id)
         if run is not None:
             fact = CommandCleanupFailed(
-                run_id=run_id,
-                session_id=run.session_id,
+                run_id=run_id, session_id=run.session_id,
                 error=RunErrorInfo(code=error.runtime_code, message=str(error), source="tool"),
             )
             self.root._notify_session_fact(fact)
@@ -158,7 +122,7 @@ class CommandLifecycle:
                         if pending.attempt is not None and not pending.attempt.done():
                             await asyncio.shield(pending.attempt)
                         return
-                    async with target.open(run.run_id) as runner:
+                    async with target(run.run_id) as runner:
                         await runner._command_deadline_due(run.run_id)
             except IrisCommandCleanupError:
                 # attempt 已报告；timer 只负责取回异常。
@@ -181,20 +145,27 @@ class CommandLifecycle:
 
     async def aclose(self) -> None:
         """撤销睡眠，等待已触发任务，并显式重试剩余 pending。"""
-        tasks = []
-        for entry in tuple(self.deadlines.values()):
-            if entry.task is not None:
-                if not entry.fired:
-                    entry.task.cancel()
-                tasks.append(entry.task)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        tasks = [entry.task for entry in self.deadlines.values() if entry.task]
+        for entry in self.deadlines.values():
+            if entry.task and not entry.fired:
+                entry.task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self.deadlines.clear()
         for pending in tuple(self.pending.values()):
             await self.join(pending)
 
-
-def _retrieve_exception(task: asyncio.Task[RunResult | None]) -> None:
-    """即使所有等待者都取消，也取回 attempt 的最终异常。"""
+def retrieve_exception(task: asyncio.Future[object]) -> None:
+    """等待者被取消时，仍取回后台任务异常。"""
     if not task.cancelled():
         task.exception()
+
+async def wait_for_cleanup(task: asyncio.Future[object]) -> asyncio.CancelledError | None:
+    """屏蔽调用方的重复取消，保留清理任务自身的失败。"""
+    interrupted = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    task.result()
+    return interrupted

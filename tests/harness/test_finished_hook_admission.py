@@ -158,7 +158,7 @@ async def test_follow_up_fifo_waits_for_finished_and_is_actively_woken(tmp_path:
         third = await manager.submit("third", mode="follow_up")
         snapshot = await manager.interrupt()
         assert snapshot.run_id == first.run_id and snapshot.phase is RunPhase.TERMINAL
-        assert manager._pending.follow_up_count == 2
+        assert len(manager._follow_up) == 2
         assert manager._runner.store.load_run(second.run_id) is None
         assert manager._runner.store.load_run(third.run_id) is None
         assert not gate.cancelled.is_set()
@@ -300,7 +300,7 @@ async def test_finished_cleanup_failure_rejects_waiter_and_fails_queued_follow_u
         with pytest.raises(IrisCommandCleanupError) as caught:
             await asyncio.wait_for(waiting, 2)
         assert caught.value is manager._runner._hook_lifecycle.admission_error
-        await _wait_until(lambda: manager._pending.follow_up_count == 0)
+        await _wait_until(lambda: len(manager._follow_up) == 0)
         assert manager._runner.store.load_run(queued.run_id) is None
         assert len(provider.requests) == 1
     finally:

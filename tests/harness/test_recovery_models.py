@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from iris.harness.recovery_models import (
+from iris.harness.recovery_point import (
     EnvironmentSnapshotManifest,
     EvolutionStateSnapshot,
     LatestSnapshot,

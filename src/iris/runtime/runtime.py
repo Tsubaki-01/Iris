@@ -392,20 +392,27 @@ class _Execution:
 
         self._emit("model.step.started")
         try:
-            response = await asyncio.wait_for(self._provider(request), remaining)
+            async with asyncio.timeout(remaining) as deadline_guard:
+                response = await self._provider(request)
             if isinstance(response, Result):
                 return response
             assistant = response.to_msg()
         except _RuntimeSinkEmissionError as exc:
             raise exc.args[0] from exc
         except TimeoutError as exc:
-            if remaining is not None and self._expired():
+            if deadline_guard.expired() or (remaining is not None and self._expired()):
                 return self._finish(Outcome.DEADLINE_EXCEEDED)
             return Result(outcome=Outcome.FAILED, cursor=cursor, error=RunErrorInfo(
                 code="PROVIDER_TIMEOUT", message=str(exc) or "Provider operation timeout",
                 source="provider",
             ))
         except Exception as exc:
+            if deadline_guard.expired() or (remaining is not None and self._expired()):
+                return Result(
+                    outcome=Outcome.DEADLINE_EXCEEDED,
+                    cursor=cursor,
+                    model_failure_usage=_provider_error_usage(exc),
+                )
             return _failed_activation(cursor, exc, model_failure_usage=_provider_error_usage(exc))
         if self._cancelled():
             return self._finish(Outcome.CANCELLED)

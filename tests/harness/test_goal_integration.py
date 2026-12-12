@@ -201,7 +201,7 @@ async def test_two_round_file_goal_with_bounded_observation_and_durable_reopen(
         if mode == "mixed_slow":
             await asyncio.wait_for(publisher.first_settled.wait(), 5)
             assert store.get_goal(created.view.goal.goal_id).rounds_started == 1
-            assert manager._event_buffer.tracked_run_count == 1
+            assert len(manager._event_buffer._run_trackers) == 1
             observed = await collect_completed_goal(manager)
             completion = next(
                 index
@@ -214,7 +214,7 @@ async def test_two_round_file_goal_with_bounded_observation_and_durable_reopen(
                 if isinstance(event, RunEvent) and event.kind is RunEventKind.RUN_TERMINAL
             ]
             assert len(terminal_positions) == 2 and max(terminal_positions) < completion
-            assert manager._event_buffer.tracked_run_count <= 1
+            assert len(manager._event_buffer._run_trackers) <= 1
         else:
             await asyncio.wait_for(publisher.completed.wait(), 5)
             assert manager._event_buffer is None

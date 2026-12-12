@@ -9,8 +9,11 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from iris.agents import AgentConfig
 from iris.evolution.models import RevisionRequest, RevisionTarget
-from iris.harness import MaintenanceCoordinator, MemoryMaintenanceBinding
-from iris.harness.evolution import build_project_evolution_binding
+from iris.harness import (
+    MaintenanceCoordinator,
+    MemoryMaintenanceBinding,
+    build_project_evolution_binding,
+)
 from iris.memory import FileMemoryMirror, MemoryObserveInput, MemoryService, SQLiteMemoryStore
 from iris.memory.generation import _DreamResponse, _FlushResponse
 from iris.memory.models import MemoryOverviewContent
@@ -131,7 +134,7 @@ async def test_revision_during_memory_cycle_is_adopted_by_the_next_cycle(
     try:
         await coordinator.prepare()
         await asyncio.wait_for(entered[0].wait(), 2)
-        first_cycle = coordinator._task
+        first_cycle = coordinator._memory.task
         assert first_cycle is not None and not first_cycle.done()
         revised = await asyncio.wait_for(
             coordinator.request_revision(
@@ -163,7 +166,7 @@ async def test_revision_during_memory_cycle_is_adopted_by_the_next_cycle(
 
         memory.observe(MemoryObserveInput(text="第二轮仍使用 uv"))
         await asyncio.wait_for(entered[1].wait(), 2)
-        second_cycle = coordinator._task
+        second_cycle = coordinator._memory.task
         assert second_cycle is not None
         released[1].set()
         await asyncio.wait_for(asyncio.shield(second_cycle), 2)

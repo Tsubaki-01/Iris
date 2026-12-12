@@ -39,17 +39,17 @@ async def test_restore_pending_waiting_attaches_without_execution(tmp_path: Path
     count = len(provider.requests)
     receipt = await manager.restore(waiting.run.run_id)
     assert receipt.disposition == "attached_waiting"
-    assert "resume" in receipt.control.allowed_commands
+    assert receipt.run_id == waiting.run.run_id
     assert len(provider.requests) == count
     await manager.submit("补充", mode="steer")
     await manager.admit_resume(
         interaction_id=waiting.pending_interaction.interaction_id,
         response=PermissionInteractionResponse(decision="approve"),
     )
-    await _wait_until(lambda: manager.snapshot().current_run_id is None)
+    await _wait_until(lambda: manager._current_run_id is None)
     terminal = await manager.restore(waiting.run.run_id)
     assert terminal.disposition == "settled"
-    assert terminal.control.current_run_id is None
+    assert manager._current_run_id is None
     assert "补充" in [message.text for message in runner.get_session("waiting").messages]
     await manager.close()
 
@@ -68,17 +68,17 @@ async def test_restore_same_run_with_done_task_really_recovers(tmp_path: Path) -
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await _wait_until(lambda: manager.snapshot().driver_state == "detached")
+    await _wait_until(lambda: manager._current_task is None)
     fence = runner.get_run(initial.run_id).current_activation_id
     with pytest.raises(IrisRunConflictError):
         await manager.restore(initial.run_id, expected_activation_id="wrong")
     receipt = await manager.restore(initial.run_id, expected_activation_id=fence)
     assert receipt.disposition == "recovery_started"
-    assert receipt.control.run.current_activation_id != fence
+    assert runner.get_run(receipt.run_id).current_activation_id != fence
     assert (await manager.restore(initial.run_id)).disposition == "already_managed"
     await manager.submit("恢复后补充", mode="steer")
     provider.release.set()
-    await _wait_until(lambda: manager.snapshot().current_run_id is None)
+    await _wait_until(lambda: manager._current_run_id is None)
     assert runner.get_run(initial.run_id).phase is RunPhase.TERMINAL
     await manager.close()
 
@@ -91,5 +91,5 @@ async def test_restore_rejects_other_session(tmp_path: Path) -> None:
     manager = SessionManager(runner, "bound")
     with pytest.raises(IrisRunStateError):
         await manager.restore(result.run.run_id)
-    assert manager.snapshot().current_run_id is None
+    assert manager._current_run_id is None
     await manager.close()

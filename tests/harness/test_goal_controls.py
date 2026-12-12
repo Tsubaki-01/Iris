@@ -319,7 +319,7 @@ async def test_mixed_tracker_capacity_waits_then_continues_after_terminal_delive
         )
         view = await manager.goal.get()
         assert view.goal.rounds_started == 1 and view.armed
-        assert manager._event_buffer.tracked_run_count == 1
+        assert len(manager._event_buffer._run_trackers) == 1
         assert manager._goal_control.driver.intent is None
         completed = await goal_state(manager.events(), "completed")
         assert completed.goal.rounds_started == 2
