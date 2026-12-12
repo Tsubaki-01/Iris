@@ -1,27 +1,52 @@
-<img src="imgs/logo/logo.png" alt="Iris logo">
+<p align="center">
+  <img src="imgs/logo/logo.png" alt="Iris logo" width="420">
+</p>
 
-# Iris
+<h1 align="center">Iris</h1>
 
-**用 YAML 声明 Agent，用 Python 接入自己的应用。**
+<p align="center">
+  <strong>Declare Agents in YAML. Embed durable execution into Python.</strong>
+</p>
 
-Iris 是面向 Python 开发者的本地优先 Agent Kit。它把模型调用、工具执行、上下文管理、人工交互和运行状态组织在一个可组合的内核中，让你从终端里的第一个助手开始，再接入自己的脚本或界面。
+<p align="center">
+  <a href="README_zh.md">简体中文</a> ·
+  <a href="https://tsubaki-01.github.io/iris-web/">Website</a> ·
+  <a href="docs/getting-started/quickstart.md">Quickstart</a> ·
+  <a href="docs/architecture/overview.md">Architecture</a> ·
+  <a href="docs/index.md">Docs</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-[官网与版本文档](https://tsubaki-01.github.io/iris-web/)
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.12%2B-blue" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
+</p>
 
-[开始使用](docs/getting-started/quickstart.md) · [理解设计](docs/design/architecture.md) · [文档首页](docs/index.md) · [参与贡献](docs/contributing/index.md)
+---
 
-## 为什么使用 Iris
+**Iris** is a local-first, lightweight Agent Kit for Python developers. It organizes model calls, tool execution, context engineering, human-in-the-loop (HITL) interaction, and durable run lifecycles into a composable core—so you can start from a terminal assistant and embed the exact same YAML Agent into your Python application or web host.
 
-- **配置与应用代码分工清楚。** YAML 声明模型、系统要求和工具，Python SDK 控制输入、运行结果和资源生命周期；CLI 与自己的宿主复用同一份 Agent 配置。
-- **围绕本地项目工作。** 配置、workspace、Skill 和模板保存在文件中，运行状态可选择进程内存储或 SQLite，无需先部署远程状态服务。
-- **按需要组合能力。** 接入 Python/MCP 工具、子 Agent、命令环境、图片和语音转录；长期记忆、Goal、项目经验与观测均有明确的启用和接入边界。
-- **完整运行有可解释的状态。** 模型与工具循环之外，还提供人工等待、取消、恢复、历史分支及上下文压缩，宿主不必从聊天消息重新推测任务进度。
+## Architecture
 
-适合本地项目助手、文件与工具驱动的任务，以及需要将 Agent 嵌入 Python 应用的场景。本地优先不等于模型推理离线：模型和联网工具仍可使用远程服务。Iris 提供 Kit 与集成接口，UI、Web 服务和模型部署由宿主选择。
+```mermaid
+flowchart LR
+    YAML["agent.yaml"] --> Runner["AgentRunner"]
+    Host["CLI / Python / Web Host"] --> Runner
+    Runner --> Runtime["AgentRuntime<br/>Context + Model & Tool Loop"]
+    Runtime --> Provider["ProviderClient<br/>Responses / Chat Completions"]
+    Runtime --> Tools["Python / MCP / Command / Subagent"]
+    Runner --> Store["LifecycleStore<br/>In-Memory / SQLite"]
+    Runtime -->|"Commit facts"| Store
+    Runner --> Host
+```
 
-## 最小体验
+- **`AgentRunner`** owns logical runs, HITL resume, cancellation, recovery, and persistence.
+- **`AgentRuntime`** executes a single activation (context budgeting, compaction, tool bridge) and commits exact facts via `RuntimeCommitPort`.
+- **Host application** owns UI, user input, and process lifecycle.
 
-需要 Python 3.12+、uv 和可用的模型凭据。以下从源码安装，在仓库根目录运行：
+## Quickstart (3 Minutes)
+
+Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and a model API key.
 
 ```powershell
 git clone https://github.com/Tsubaki-01/Iris.git
@@ -29,59 +54,46 @@ cd Iris
 uv sync
 ```
 
-创建 `agent.yaml`：
+Create `agent.yaml`:
 
 ```yaml
 name: first-agent
 model: deepseek/deepseek-flash
-system: 你是一个中文助手，清楚说明依据，不编造项目事实。
+system: You are a helpful assistant. State your evidence clearly and never fabricate project facts.
 ```
 
-PowerShell 中设置凭据并启动：
+Set credentials and launch the terminal host:
 
 ```powershell
-$env:IRIS_PROVIDER_API_KEYS__DEEPSEEK = "替换为你的 API key"
+# PowerShell (Bash/Zsh: export IRIS_PROVIDER_API_KEYS__DEEPSEEK="your-api-key")
+$env:IRIS_PROVIDER_API_KEYS__DEEPSEEK = "your-api-key"
 uv run iris chat agent.yaml
 ```
 
-输入问题即可开始，`/exit` 退出。也可使用 `--env-file .env.local` 显式加载凭据。模型默认使用 Responses，其他服务或协议的设置见[配置参考](docs/reference/configuration.md)。
+> Defaults to the `responses` API style. For services requiring Chat Completions, set `model.api_style: chat_completions`. See [Quickstart](docs/getting-started/quickstart.md) and [Python SDK](docs/getting-started/python-sdk.md) to add file tools, SQLite persistence, and Python embedding.
 
-接下来按[快速开始](docs/getting-started/quickstart.md)增加文件工具与 SQLite，或将同一 YAML [接入 Python](docs/getting-started/python-sdk.md)。安装步骤依据本仓库，不假定公共包仓库中的同名包就是本项目。
+## Key Capabilities
 
-## 整体如何工作
+- **Config-First & Embeddable**: Declare models, system prompts/context, permissions, and tools in YAML; share the exact same config between `iris chat` and `AgentRunner.from_config_path()`.
+- **Durable Lifecycle & Safe Recovery**: First-class `Session` / `Run` / `Activation` / `Checkpoint` state in memory or SQLite, typed HITL (`permission` & `question`), fail-closed `outcome_unknown` recovery, session branching (`fork`), and optional Docker + SQLite environment snapshots.
+- **Context Engineering Built In**: Unified request token budgeting, large-result offloading + `context_read`/`context_search`, deterministic pruning & trimming, compaction, per-step `ContextSource`, session working memory, and deferred `tool_search`.
+- **Composable Tooling & Extensions**: Python `@tool` / `BaseTool`, MCP (STDIO / Streamable HTTP / SSE), Native & Docker command/Python execution, project `SKILL.md`, subagent delegation with proxied HITL, Hooks, ToolMiddleware, and Decision evaluators.
+- **Optional Long-Term & Host Capabilities**: Long-term Memory (SQLite + Markdown mirror + idle generation), Project Evolution, persistent Goals & Markdown Todos, multimodal images, streaming ASR, SSE/WebSocket gateway, and OpenTelemetry tracing.
 
-```mermaid
-flowchart LR
-    YAML["Agent YAML"] --> Runner["AgentRunner"]
-    Host["CLI / Python 宿主"] --> Runner
-    Runner --> Runtime["上下文 + 模型与工具循环"]
-    Runtime --> Provider["模型协议适配"]
-    Runtime --> Tools["Python / MCP / 命令 / 子 Agent"]
-    Runner --> Store["运行状态：内存 / SQLite"]
-    Runtime -->|"提交运行事实"| Store
-    Runner --> Host
-```
+## Documentation
 
-Runner 拥有完整任务的创建、继续和结算；runtime 推进一次激活；store 保存权威状态。宿主负责界面和进程资源。详情见[架构总览](docs/design/architecture.md)。
+Full documentation (in Chinese, synced to [iris-web](https://tsubaki-01.github.io/iris-web/)):
 
-## 从任务进入文档
-
-| 你想做什么 | 入口 |
+| Layer | Entry Points |
 | --- | --- |
-| 配置模型、背景与工具 | [配置 Agent](docs/cookbook/configure-agent.md)、[工具开发](docs/cookbook/tools.md)、[MCP](docs/cookbook/mcp.md) |
-| 处理会话、人工回答、取消与恢复 | [会话管理](docs/cookbook/sessions.md)、[人工交互与恢复](docs/cookbook/hitl-recovery.md) |
-| 控制长对话上下文 | [使用指南](docs/cookbook/context.md)、[设计总览](docs/design/context-engineering.md) |
-| 执行命令、使用 Skill 或子 Agent | [命令环境](docs/cookbook/commands.md)、[Skill 与委派](docs/cookbook/skills-subagents.md) |
-| 管理长期知识与持续任务 | [记忆](docs/cookbook/memory.md)、[Goal/Todo](docs/cookbook/goals-todos.md)、[项目经验](docs/cookbook/evolution.md) |
-| 接入媒体、流式界面与观测 | [图片/ASR](docs/cookbook/media.md)、[流式宿主](docs/cookbook/streaming.md)、[观测](docs/cookbook/observability.md) |
-| 查参数、接口和命令 | [参考手册入口](docs/index.md#查询精确规则) |
-| 系统理解或介绍项目 | [项目讲解路线](docs/project-tour.md) |
+| **Getting Started** | [Quickstart](docs/getting-started/quickstart.md) · [Core Concepts](docs/getting-started/concepts.md) · [Python SDK](docs/getting-started/python-sdk.md) |
+| **How-To Guides** | [Configuration](docs/guides/configuration.md) · [Tools & MCP](docs/guides/tools-and-mcp.md) · [Sessions & HITL](docs/guides/sessions-and-hitl.md) · [Context](docs/guides/context-management.md) · [Skills & Subagents](docs/guides/skills-and-delegation.md) · [Memory & Goals](docs/guides/memory-and-goals.md) · [Media, Streaming & OTel](docs/guides/media-streaming-observability.md) · [Extensions](docs/guides/extensions.md) · [Troubleshooting](docs/guides/troubleshooting.md) |
+| **Architecture & ADRs** | [Overview](docs/architecture/overview.md) · [Lifecycle & Recovery](docs/architecture/lifecycle-and-recovery.md) · [Context Engineering](docs/architecture/context-engineering.md) · [Tools & Extensions](docs/architecture/tools-and-extensions.md) · [Memory & Evolution](docs/architecture/memory-and-evolution.md) · [ADRs](docs/architecture/adr/0001-runner-runtime-store-split.md) |
+| **Reference** | [Configuration](docs/reference/configuration.md) · [SDK](docs/reference/sdk.md) · [Tools](docs/reference/tools.md) · [Context](docs/reference/context.md) · [Memory & Goals](docs/reference/memory-and-goals.md) · [Media & Streaming](docs/reference/media-and-streaming.md) · [CLI](docs/reference/cli.md) |
 
-## 参与贡献
+## Contributing & License
 
-从[贡献指南](docs/contributing/index.md)准备环境，用[源码地图](docs/contributing/source-map.md)找到职责和入口，针对改动运行相关测试。设计解释、公开契约和可运行配方共同构成项目的查阅手册。
-
-项目采用 [MIT License](LICENSE)。
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, module ownership, testing, and PR guidelines, and [SECURITY.md](SECURITY.md) for vulnerability disclosure. Released under the [MIT License](LICENSE).
 
 ## Star History
 

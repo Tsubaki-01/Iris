@@ -13,8 +13,8 @@
 | [doubao.yaml](doubao.yaml) | 豆包流式 ASR | 使用已开通的资源 ID 和豆包语音 API key |
 | [dashscope.yaml](dashscope.yaml) | 阿里 Fun-ASR-Realtime | 将 `{WorkspaceId}` 替换为实际业务空间，使用账号地域的 endpoint 和百炼 key |
 
-两份 YAML 的完整内容也可在[语音 SDK README](../../src/iris/speech/README.md#yaml-配置与开关)
-同页比较。顶层 model 是主 Agent 模型，speech.model 是 ASR 模型或资源，互相独立。
+完整语音配置字段见[媒体、流式与观测参考](../../docs/reference/media-and-streaming.md#2-图片与语音转录asr)。
+顶层 model 是主 Agent 模型，speech.model 是 ASR 模型或资源，互相独立。
 
 在 `.env` 配置所选服务的专属 key；如果使用 `--submit`，再配置主 Agent 的 key：
 
@@ -35,7 +35,6 @@ frames，不发送 WAV 头；不负责录音、MP3 解码或重采样。音频�
 从仓库根目录运行：
 
 ```powershell
-$env:UV_CACHE_DIR = "$PWD\tmp\uv-cache"
 uv run python examples/audio/transcribe_stream.py --config examples/audio/doubao.yaml --audio sample.wav --env-file .env
 uv run python examples/audio/transcribe_stream.py --config examples/audio/dashscope.yaml --audio sample.wav --env-file .env
 ```

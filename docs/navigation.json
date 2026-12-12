@@ -14,11 +14,11 @@
       "items": [
         {
           "path": "getting-started/quickstart.md",
-          "text": "运行第一个 Agent"
+          "text": "快速开始"
         },
         {
           "path": "getting-started/concepts.md",
-          "text": "必要概念"
+          "text": "核心概念"
         },
         {
           "path": "getting-started/python-sdk.md",
@@ -27,140 +27,96 @@
       ]
     },
     {
-      "text": "理解设计",
+      "text": "使用指南",
       "items": [
         {
-          "path": "design/architecture.md",
-          "text": "架构总览"
-        },
-        {
-          "path": "design/lifecycle.md",
-          "text": "运行与持久化"
-        },
-        {
-          "path": "design/human-interaction.md",
-          "text": "人工交互"
-        },
-        {
-          "path": "design/context-engineering.md",
-          "text": "上下文工程"
-        },
-        {
-          "path": "design/tool-execution.md",
-          "text": "工具执行与发现"
-        },
-        {
-          "path": "design/delegation.md",
-          "text": "Skill 与委派"
-        },
-        {
-          "path": "design/memory.md",
-          "text": "长期记忆"
-        },
-        {
-          "path": "design/evolution.md",
-          "text": "经验与修订"
-        },
-        {
-          "path": "design/goals.md",
-          "text": "Goal 与 Todo"
-        },
-        {
-          "path": "design/messages-media.md",
-          "text": "消息与媒体"
-        },
-        {
-          "path": "design/streaming-observability.md",
-          "text": "流式与观测"
-        },
-        {
-          "path": "design/extensions.md",
-          "text": "扩展点"
-        },
-        {
-          "path": "project-tour.md",
-          "text": "项目导览"
-        }
-      ]
-    },
-    {
-      "text": "Cookbook",
-      "items": [
-        {
-          "path": "cookbook/configure-agent.md",
+          "path": "guides/configuration.md",
           "text": "配置 Agent"
         },
         {
-          "path": "cookbook/tools.md",
-          "text": "编写工具"
+          "path": "guides/tools-and-mcp.md",
+          "text": "工具、MCP 与命令执行"
         },
         {
-          "path": "cookbook/mcp.md",
-          "text": "MCP 与检索"
+          "path": "guides/sessions-and-hitl.md",
+          "text": "会话管理、人工交互与恢复"
         },
         {
-          "path": "cookbook/commands.md",
-          "text": "命令与执行环境"
+          "path": "guides/context-management.md",
+          "text": "上下文管理与预算控制"
         },
         {
-          "path": "cookbook/skills-subagents.md",
-          "text": "Skill 与子 Agent"
+          "path": "guides/skills-and-delegation.md",
+          "text": "Skill 与子 Agent 委派"
         },
         {
-          "path": "cookbook/sessions.md",
-          "text": "管理会话"
+          "path": "guides/memory-and-goals.md",
+          "text": "长期记忆、项目经验与目标清单"
         },
         {
-          "path": "cookbook/hitl-recovery.md",
-          "text": "人工交互与恢复"
+          "path": "guides/media-streaming-observability.md",
+          "text": "图片、语音、流式宿主与观测"
         },
         {
-          "path": "cookbook/context.md",
-          "text": "提供上下文"
+          "path": "guides/extensions.md",
+          "text": "扩展点指南"
         },
         {
-          "path": "cookbook/memory.md",
-          "text": "启用长期记忆"
-        },
-        {
-          "path": "cookbook/evolution.md",
-          "text": "使用项目经验"
-        },
-        {
-          "path": "cookbook/goals-todos.md",
-          "text": "目标与清单"
-        },
-        {
-          "path": "cookbook/media.md",
-          "text": "图片与语音"
-        },
-        {
-          "path": "cookbook/streaming.md",
-          "text": "流式宿主"
-        },
-        {
-          "path": "cookbook/observability.md",
-          "text": "观测"
-        },
-        {
-          "path": "cookbook/extensions.md",
-          "text": "Hook 与 Middleware"
+          "path": "guides/troubleshooting.md",
+          "text": "常见问题排查"
         }
       ]
     },
     {
-      "text": "Reference",
+      "text": "架构与决策",
+      "items": [
+        {
+          "path": "architecture/overview.md",
+          "text": "架构总览"
+        },
+        {
+          "path": "architecture/lifecycle-and-recovery.md",
+          "text": "运行生命周期与恢复"
+        },
+        {
+          "path": "architecture/context-engineering.md",
+          "text": "上下文工程机制"
+        },
+        {
+          "path": "architecture/tools-and-extensions.md",
+          "text": "工具执行与扩展点"
+        },
+        {
+          "path": "architecture/memory-and-evolution.md",
+          "text": "长期记忆与演化"
+        },
+        {
+          "path": "architecture/adr/0001-runner-runtime-store-split.md",
+          "text": "ADR-0001 分层架构"
+        },
+        {
+          "path": "architecture/adr/0002-fail-closed-tool-claim-recovery.md",
+          "text": "ADR-0002 Fail-Closed 恢复"
+        },
+        {
+          "path": "architecture/adr/0003-boundary-only-validation.md",
+          "text": "ADR-0003 边界校验原则"
+        },
+        {
+          "path": "architecture/adr/0004-local-first-multi-store.md",
+          "text": "ADR-0004 本地多存储策略"
+        }
+      ]
+    },
+    {
+      "text": "参考手册",
       "items": [
         {
           "path": "reference/configuration.md",
           "text": "配置参考"
         },
         {
-          "path": "reference/context.md",
-          "text": "Context 与模板"
-        },
-        {
-          "path": "reference/runtime.md",
+          "path": "reference/sdk.md",
           "text": "运行与会话 SDK"
         },
         {
@@ -168,45 +124,20 @@
           "text": "工具与扩展"
         },
         {
-          "path": "reference/memory-goals.md",
+          "path": "reference/context.md",
+          "text": "Context 与模板"
+        },
+        {
+          "path": "reference/memory-and-goals.md",
           "text": "记忆与长期能力"
         },
         {
-          "path": "reference/media.md",
-          "text": "消息与媒体"
-        },
-        {
-          "path": "reference/streaming-observability.md",
-          "text": "流式与观测"
+          "path": "reference/media-and-streaming.md",
+          "text": "媒体、流式与观测"
         },
         {
           "path": "reference/cli.md",
           "text": "CLI"
-        }
-      ]
-    },
-    {
-      "text": "参与贡献",
-      "items": [
-        {
-          "path": "contributing/index.md",
-          "text": "开发入口"
-        },
-        {
-          "path": "contributing/source-map.md",
-          "text": "源码地图"
-        },
-        {
-          "path": "contributing/extending.md",
-          "text": "扩展与内核边界"
-        },
-        {
-          "path": "contributing/testing.md",
-          "text": "测试与实验"
-        },
-        {
-          "path": "contributing/docs.md",
-          "text": "维护文档"
         }
       ]
     }

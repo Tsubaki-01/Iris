@@ -155,7 +155,7 @@ uv run python -m examples.lifecycle.resume --config examples/subagent/agent.yaml
 Catalog 路径相对父 YAML，child 配置路径相对 catalog；只有被选中的 child YAML 才会加载。
 Child 是普通 Agent 配置，当前只支持一层委派；它仅接收委派 prompt，不自动继承父会话历史。
 需要传递的材料应直接写入 prompt。Python SDK 的装配与恢复接口见
-[harness README](../src/iris/harness/README.md)。
+[运行 SDK 参考](../docs/reference/sdk.md)。
 
 ## Provider
 

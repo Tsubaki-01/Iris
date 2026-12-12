@@ -42,7 +42,7 @@ DeepSeek 两种协议复用逻辑 DeepSeek 凭据。Responses 使用 LiteLLM `op
 `/responses`，Chat 使用 `deepseek` 传输发送 `/chat/completions`，失败不会自动切换协议。
 Responses 工具图片放入对应 `call_id` 的原生 output；Chat adapter 保留工具回执，随后追加
 带工具来源关联的 user 图片消息。该追加仅发生在发送请求时，不改变已存历史。
-详见 [provider 图片契约](../../src/iris/providers/README.md#图片输入)。
+详见[消息与媒体参考](../../docs/reference/media-and-streaming.md#2-图片与语音转录asr)。
 
 ## SDK 调用与历史回读
 
