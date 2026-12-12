@@ -1,5 +1,4 @@
 """Iris Agent 配置公共导出。"""
-
 from .config import (
     AgentConfig,
     AgentContextConfig,
@@ -29,29 +28,11 @@ from .config import (
 )
 
 __all__ = [
-    "AgentConfig",
-    "AgentContextConfig",
-    "AgentDecisionConfig",
-    "AgentMCPConfig",
-    "AgentSkillsConfig",
-    "CompactionConfig",
-    "ContextPolicyConfig",
-    "CommandConfig",
-    "CommandHookHandlerConfig",
-    "EnvironmentRecoveryConfig",
-    "HookConfig",
-    "HookHandlerConfig",
-    "MaintenanceConfig",
-    "MiddlewareConfig",
-    "ModelConfig",
-    "MCPServerOverride",
-    "PermissionsConfig",
-    "PythonToolsConfig",
-    "PythonHookHandlerConfig",
-    "SessionConfig",
-    "ToolsConfig",
-    "ToolMiddlewareConfig",
-    "build_tool_registry",
-    "load_agent_config",
+    "AgentConfig", "AgentContextConfig", "AgentDecisionConfig", "AgentMCPConfig",
+    "AgentSkillsConfig", "CompactionConfig", "ContextPolicyConfig", "CommandConfig",
+    "CommandHookHandlerConfig", "EnvironmentRecoveryConfig", "HookConfig", "HookHandlerConfig",
+    "MaintenanceConfig", "MiddlewareConfig", "ModelConfig", "MCPServerOverride",
+    "PermissionsConfig", "PythonToolsConfig", "PythonHookHandlerConfig", "SessionConfig",
+    "ToolsConfig", "ToolMiddlewareConfig", "build_tool_registry", "load_agent_config",
     "parse_agent_config",
 ]

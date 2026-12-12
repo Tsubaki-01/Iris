@@ -7,8 +7,8 @@ import pytest
 from iris.context import ContextBuildScope, ContextContribution, ContextSnapshot
 from iris.exceptions import IrisConfigError, IrisGoalError, IrisTemplateError
 from iris.goal import GoalReason, GoalService
-from iris.goal.context import GoalContextSource, render_continuation
 from iris.goal.store import AdmitGoalRun
+from iris.goal.tools import GoalContextSource, render_continuation
 from iris.prompts import PromptSource
 from iris.store import InMemoryLifecycleStore
 from iris.utils.templating import TemplateRenderer

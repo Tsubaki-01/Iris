@@ -23,8 +23,7 @@ from ..command.service import CommandBinding, CommandService
 from ..config import get_config
 from ..decision import DecisionConfig, build_decision_client, load_decision_config
 from ..exceptions import IrisConfigError
-from ..goal.context import GoalContextSource
-from ..goal.tools import GetGoalTool, ReportGoalTool
+from ..goal.tools import GetGoalTool, GoalContextSource, ReportGoalTool
 from ..hooks._dispatch_types import CommandHookRegistration
 from ..hooks.command import CommandHookAdapter
 from ..hooks.dispatcher import HookDispatcher

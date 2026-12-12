@@ -37,10 +37,10 @@ from ..exceptions import (
     IrisRunStateError,
     IrisTodoError,
 )
-from ..goal.context import render_continuation
 from ..goal.models import GoalAdmission, GoalProcessState, GoalRef
 from ..goal.service import GoalService
 from ..goal.store import AdmitGoalRun, GoalStore
+from ..goal.tools import render_continuation
 from ..hitl import (
     ApprovedToolCall,
     HumanInteraction,

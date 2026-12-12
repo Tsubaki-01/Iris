@@ -3,8 +3,8 @@
 import pytest
 
 from iris.exceptions import IrisGoalStateError
-from iris.goal.driver import GoalDriver
 from iris.goal.service import GoalService
+from iris.goal.session import GoalDriver
 from iris.store import InMemoryLifecycleStore
 
 

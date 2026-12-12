@@ -26,12 +26,17 @@ from ..exceptions import (
     IrisRunStateError,
 )
 from ..goal.models import GoalAdmission, GoalRunBinding, GoalSettlement, GoalSnapshot
-from ..goal.settlement import GoalRunEvidence, decide_settlement
-from ..goal.store import AdmitGoalRun, ClearGoal, CreateGoal, GoalUpdate, ResumeGoal
-from ..goal.transitions import (
+from ..goal.store import (
+    AdmitGoalRun,
+    ClearGoal,
+    CreateGoal,
+    GoalRunEvidence,
+    GoalUpdate,
+    ResumeGoal,
     admit_goal_snapshot,
     apply_goal_update,
     create_goal_snapshot,
+    decide_settlement,
     require_current_goal,
     require_goal_creation,
 )

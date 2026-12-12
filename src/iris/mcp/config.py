@@ -1,7 +1,4 @@
 """导入通用 MCP 文件，并在准备边界解析环境与相对路径。"""
-
-from __future__ import annotations
-
 import re
 import tomllib
 from collections.abc import Mapping
@@ -18,29 +15,10 @@ from ..exceptions import IrisConfigError
 from .models import MCPConfig, MCPDiagnostic, MCPResolvedServer, MCPServerConfig
 
 _ROOTS = ("mcpServers", "servers", "mcp_servers")
-_SOURCE_FIELDS = {
-    "command",
-    "args",
-    "cwd",
-    "env",
-    "env_vars",
-    "envFile",
-    "type",
-    "url",
-    "serverUrl",
-    "headers",
-    "http_headers",
-    "env_http_headers",
-    "bearer_token_env_var",
-    "enabled",
-    "disabled",
-    "required",
-    "startup_timeout_sec",
-    "startup_timeout_ms",
-    "tool_timeout_sec",
-    "enabled_tools",
-    "disabled_tools",
-}
+_SOURCE_FIELDS = {"command", "args", "cwd", "env", "env_vars", "envFile", "type",
+                  "url", "serverUrl", "headers", "http_headers", "env_http_headers",
+                  "bearer_token_env_var", "enabled", "disabled", "required", "startup_timeout_sec",
+                  "startup_timeout_ms", "tool_timeout_sec", "enabled_tools", "disabled_tools"}
 _BOOL = TypeAdapter(StrictBool)
 _NUMBER = TypeAdapter(float)
 _HEADERS = TypeAdapter(dict[str, str])
@@ -48,14 +26,11 @@ _EXPRESSION = re.compile(r"\$\{([^}]*)\}")
 _VARIABLE = re.compile(r"(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?", re.DOTALL)
 _CLIENT_VARIABLES = {"workspaceFolder", "userHome", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR"}
 
-
 def _config_error(server_id: str, field: str, message: str) -> IrisConfigError:
     """错误仅保留定位信息，避免包含环境或 header 的原始输入。"""
     return IrisConfigError(message, server_id=server_id, field=field)
 
-
 def _normalize_server(server_id: str, raw: dict[str, Any]) -> dict[str, Any]:
-    """归一已启用 server 的来源别名，不读取宿主环境。"""
     unknown = raw.keys() - _SOURCE_FIELDS
     if unknown:
         raise _config_error(server_id, sorted(unknown)[0], "该来源字段首版不支持")
@@ -87,20 +62,8 @@ def _normalize_server(server_id: str, raw: dict[str, Any]) -> dict[str, Any]:
     data["transport"] = "streamable-http" if transport in ("http", "streamable_http") else transport
     return data
 
-
 def load_mcp_config(path: Path, *, overrides: Mapping[str, MCPServerOverride]) -> MCPConfig:
-    """读取一个明确的 MCP 文件并归一其启用声明。
-
-    Args:
-        path: JSON、JSONC 或 TOML 文件。
-        overrides: 以原始 server 名为键的 Iris 策略。
-
-    Returns:
-        有效声明及 optional server 的诊断；尚不解析环境。
-
-    Raises:
-        IrisConfigError: 文件、引用、根区段或 required server 声明无效。
-    """
+    """读取一个明确的 MCP 文件并归一其启用声明。"""
     try:
         source = path.read_text(encoding="utf-8-sig")
         if path.suffix.lower() == ".toml":
@@ -122,6 +85,7 @@ def load_mcp_config(path: Path, *, overrides: Mapping[str, MCPServerOverride]) -
         raise IrisConfigError("MCP override 引用了不存在的 server", server_id=sorted(missing)[0])
     servers: list[MCPServerConfig] = []
     diagnostics: list[MCPDiagnostic] = []
+    source_dir = path.resolve().parent
     for server_id, raw in declarations.items():
         if not isinstance(raw, dict):
             raise _config_error(server_id, "server", "server 必须是 mapping")
@@ -139,16 +103,8 @@ def load_mcp_config(path: Path, *, overrides: Mapping[str, MCPServerOverride]) -
         required = policy.get("required", raw.get("required", True))
         try:
             data = _normalize_server(server_id, raw)
-            data.update(policy)
-            servers.append(
-                MCPServerConfig.model_validate(
-                    {
-                        **data,
-                        "server_id": server_id,
-                        "source_dir": path.resolve().parent,
-                    }
-                )
-            )
+            data.update(policy, server_id=server_id, source_dir=source_dir)
+            servers.append(MCPServerConfig.model_validate(data))
         except (ValidationError, IrisConfigError) as error:
             if isinstance(error, ValidationError):
                 detail = error.errors(include_input=False)[0]
@@ -158,75 +114,30 @@ def load_mcp_config(path: Path, *, overrides: Mapping[str, MCPServerOverride]) -
                 cause = error
             if required is not False:
                 raise cause from None
-            diagnostics.append(
-                MCPDiagnostic(
-                    server_id,
-                    "config",
-                    "MCP_CONFIG_INVALID",
-                    str(cause),
-                    cause.context.get("field"),
-                )
-            )
+            diagnostics.append(MCPDiagnostic(
+                server_id, "config", "MCP_CONFIG_INVALID", str(cause),
+                cause.context.get("field"),
+            ))
     return MCPConfig(tuple(servers), tuple(diagnostics))
 
-
-def _expand_environment(
-    value: str,
-    *,
-    environ: Mapping[str, str],
-    server_id: str,
-    field: str,
-) -> str:
-    """单次替换支持的环境表达式，替换结果不再次解释。"""
-
-    def replace(match: re.Match[str]) -> str:
-        expression = match[1]
-        variable = _VARIABLE.fullmatch(expression)
-        if variable is None or expression in _CLIENT_VARIABLES:
-            raise _config_error(server_id, field, "首版不支持该客户端表达式")
-        name, default = variable.groups()
-        current = environ.get(name)
-        if default is not None:
-            return current or default
-        if current is None:
-            raise _config_error(server_id, field, f"缺少环境变量 {name}")
-        return current
-
-    return _EXPRESSION.sub(replace, value)
-
-
-def resolve_server_config(
-    server: MCPServerConfig,
-    *,
-    environ: Mapping[str, str],
-    workspace_root: Path,
-) -> MCPResolvedServer:
-    """解析一次宿主环境、dotenv 和路径，产出 SDK 可直接消费的配置。
-
-    Args:
-        server: 已验证的 server 声明。
-        environ: 本次准备使用的宿主环境，不会被修改。
-        workspace_root: 未声明 STDIO cwd 时使用的工作区。
-
-    Returns:
-        有效连接字段与本地策略。
-
-    Raises:
-        IrisConfigError: 环境缺失、客户端表达式、dotenv 读取失败或有效 header 冲突。
-    """
-
-    def expand(value: str, field: str) -> str:
-        return _expand_environment(value, environ=environ, server_id=server.server_id, field=field)
-
+def resolve_server_config(server: MCPServerConfig, *, environ: Mapping[str, str],
+                          workspace_root: Path) -> MCPResolvedServer:
+    """解析一次宿主环境、dotenv 和路径，产出 SDK 可直接消费的配置。"""
     def env_value(name: str, field: str) -> str:
         if name not in environ:
             raise _config_error(server.server_id, field, f"缺少环境变量 {name}")
         return environ[name]
-
+    def expand(value: str, field: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            variable = _VARIABLE.fullmatch(match[1])
+            if variable is None or match[1] in _CLIENT_VARIABLES:
+                raise _config_error(server.server_id, field, "首版不支持该客户端表达式")
+            name, default = variable.groups()
+            return env_value(name, field) if default is None else environ.get(name) or default
+        return _EXPRESSION.sub(replace, value)
     def resolve_path(value: str, field: str) -> Path:
         path = Path(expand(value, field))
         return path if path.is_absolute() else (server.source_dir / path).resolve()
-
     env: dict[str, str] = {}
     headers: dict[str, str] = {}
     cwd: Path | None = None
@@ -239,19 +150,13 @@ def resolve_server_config(
             except (OSError, UnicodeError):
                 raise _config_error(server.server_id, "envFile", "无法读取 dotenv 文件") from None
             values = dotenv_values(stream=StringIO(source), interpolate=False)
-            env.update(
-                (name, expand(value, "envFile"))
-                for name, value in values.items()
-                if value is not None
-            )
+            env.update({k: expand(v, "envFile") for k, v in values.items() if v is not None})
         env.update((name, expand(value, "env")) for name, value in server.env.items())
         cwd = workspace_root if server.cwd is None else resolve_path(server.cwd, "cwd")
     else:
         candidates = [(name, expand(value, "headers")) for name, value in server.header_values]
-        candidates.extend(
-            (name, env_value(variable, "env_http_headers"))
-            for name, variable in server.env_http_headers.items()
-        )
+        for name, variable in server.env_http_headers.items():
+            candidates.append((name, env_value(variable, "env_http_headers")))
         if server.bearer_token_env_var is not None:
             token = env_value(server.bearer_token_env_var, "bearer_token_env_var")
             candidates.append(("authorization", f"Bearer {token}"))
@@ -261,21 +166,12 @@ def resolve_server_config(
                 raise _config_error(server.server_id, key, "有效 header 值冲突")
             headers[key] = value
     return MCPResolvedServer(
-        server_id=server.server_id,
-        transport=server.transport,
+        server_id=server.server_id, transport=server.transport,
         command=expand(server.command, "command") if server.command is not None else None,
-        args=tuple(expand(arg, "args") for arg in server.args),
-        cwd=cwd,
-        env=env,
-        url=expand(server.url, "url") if server.url is not None else None,
-        headers=headers,
-        required=server.required,
-        trust_annotations=server.trust_annotations,
-        startup_timeout_sec=server.startup_timeout_sec,
-        tool_timeout_sec=server.tool_timeout_sec,
-        enabled_tools=server.enabled_tools,
-        disabled_tools=server.disabled_tools,
+        args=tuple(expand(arg, "args") for arg in server.args), cwd=cwd, env=env,
+        url=expand(server.url, "url") if server.url is not None else None, headers=headers,
+        required=server.required, trust_annotations=server.trust_annotations,
+        startup_timeout_sec=server.startup_timeout_sec, tool_timeout_sec=server.tool_timeout_sec,
+        enabled_tools=server.enabled_tools, disabled_tools=server.disabled_tools,
     )
-
-
 __all__ = ["load_mcp_config", "resolve_server_config"]
