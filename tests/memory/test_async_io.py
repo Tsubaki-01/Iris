@@ -17,7 +17,6 @@ from iris.memory import (
     MemoryConfig,
     MemoryFetchTool,
     MemoryFetchToolInput,
-    MemoryIOExecutionMode,
     MemoryItem,
     MemoryItemPatch,
     MemoryOverviewContent,
@@ -40,7 +39,7 @@ async def test_thread_read_uses_one_worker_and_keeps_connection_lifecycle_togeth
     operation: str,
 ) -> None:
     store = SQLiteMemoryStore(tmp_path / "thread.db")
-    service = MemoryService(store, io_execution_mode=MemoryIOExecutionMode.THREAD)
+    service = MemoryService(store)
     namespace = "project"
     service.remember(MemoryWriteInput(namespace=namespace, text="thread item", reason="test"))
     loop_thread = threading.get_ident()
@@ -64,9 +63,9 @@ async def test_thread_read_uses_one_worker_and_keeps_connection_lifecycle_togeth
         return await original_to_thread(function, *args, **kwargs)
 
     @contextmanager
-    def connection() -> Iterator[object]:
+    def connection(*, write: bool = False) -> Iterator[object]:
         create_threads.append(threading.get_ident())
-        with original_connection() as opened:
+        with original_connection(write=write) as opened:
             opened.set_trace_callback(lambda _: execute_threads.append(threading.get_ident()))
             yield opened
         close_threads.append(threading.get_ident())
@@ -135,17 +134,12 @@ async def test_overviews_whole_read_runs_all_namespaces_in_one_worker(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "mode",
-    [MemoryIOExecutionMode.INLINE, MemoryIOExecutionMode.THREAD],
-)
 async def test_async_read_preserves_memory_exception_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mode: MemoryIOExecutionMode,
 ) -> None:
-    store = SQLiteMemoryStore(tmp_path / f"error-{mode.value}.db")
-    service = MemoryService(store, io_execution_mode=mode)
+    store = SQLiteMemoryStore(tmp_path / "error.db")
+    service = MemoryService(store)
     error = IrisMemoryError("injected memory read failure")
 
     def fail(query: MemorySearchQuery, namespaces: Sequence[str]) -> MemorySearchResponse:
@@ -164,7 +158,6 @@ async def test_async_read_preserves_memory_exception_identity(
 async def test_cancelled_thread_read_does_not_publish_late_result(tmp_path: Path) -> None:
     service = MemoryService(
         SQLiteMemoryStore(tmp_path / "cancel.db"),
-        io_execution_mode=MemoryIOExecutionMode.THREAD,
     )
     started = threading.Event()
     release = threading.Event()
@@ -186,31 +179,13 @@ async def test_cancelled_thread_read_does_not_publish_late_result(tmp_path: Path
     assert task.cancelled()
 
 
-def test_configured_sqlite_uses_thread_but_direct_service_stays_inline(tmp_path: Path) -> None:
-    configured = build_memory_service_from_config(
-        MemoryConfig(
-            enabled=True,
-            path=".iris/memory/memory.db",
-            root=".iris/memory",
-        ),
-        tmp_path,
-    )
-    assert configured is not None
-
-    assert configured.io_execution_mode is MemoryIOExecutionMode.THREAD
-    assert (
-        MemoryService(SQLiteMemoryStore(tmp_path / "direct.db")).io_execution_mode
-        is MemoryIOExecutionMode.INLINE
-    )
-
-
 @pytest.mark.asyncio
 async def test_memory_tools_keep_policy_on_loop_and_submit_one_job_per_operation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = SQLiteMemoryStore(tmp_path / "tools.db")
-    service = MemoryService(store, io_execution_mode=MemoryIOExecutionMode.THREAD)
+    service = MemoryService(store)
     first_namespace = "private-a"
     second_namespace = "private-b"
     first = service.remember(
@@ -278,26 +253,6 @@ async def test_memory_tools_keep_policy_on_loop_and_submit_one_job_per_operation
     assert all(thread_id != loop_thread for thread_id in store_threads)
 
 
-class _CustomReadStore:
-    def __init__(self) -> None:
-        self.search_threads: list[int] = []
-
-    def search(self, query: MemorySearchQuery, namespaces: Sequence[str]) -> MemorySearchResponse:
-        del query, namespaces
-        self.search_threads.append(threading.get_ident())
-        return MemorySearchResponse((), False)
-
-
-@pytest.mark.asyncio
-async def test_direct_custom_store_remains_inline() -> None:
-    store = _CustomReadStore()
-    service = MemoryService(store)  # type: ignore[arg-type]
-    assert await service.asearch(
-        MemorySearchQuery(query="anything"), ["project"]
-    ) == MemorySearchResponse((), False)
-    assert store.search_threads == [threading.get_ident()]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["remember", "update", "forget"])
 async def test_async_write_and_mirror_refresh_share_one_worker_job(
@@ -305,7 +260,7 @@ async def test_async_write_and_mirror_refresh_share_one_worker_job(
 ) -> None:
     mirror = FileMemoryMirror(tmp_path / "mirror")
     store = SQLiteMemoryStore(tmp_path / "writes.db")
-    service = MemoryService(store, mirror=mirror, io_execution_mode=MemoryIOExecutionMode.THREAD)
+    service = MemoryService(store, mirror=mirror)
     seeded = service.remember(MemoryWriteInput(text="seed", reason="seed"))
     loop_thread = threading.get_ident()
     worker_jobs = 0
@@ -316,9 +271,9 @@ async def test_async_write_and_mirror_refresh_share_one_worker_job(
     original_to_thread = asyncio.to_thread
 
     @contextmanager
-    def connection() -> Iterator[object]:
+    def connection(*, write: bool = False) -> Iterator[object]:
         connection_threads.append(threading.get_ident())
-        with original_connection() as opened:
+        with original_connection(write=write) as opened:
             yield opened
 
     def replace(relative_path: str, content: str) -> None:

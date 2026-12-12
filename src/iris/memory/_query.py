@@ -1,7 +1,5 @@
 """FTS 索引与普通文本查询共用的词法处理。"""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Iterator, Sequence, Set
 
@@ -13,10 +11,8 @@ def iter_token_spans(text: str) -> Iterator[tuple[str, int, int]]:
     for match in _SEGMENTS.finditer(text):
         segment = match.group()
         start, end = match.span()
-        if segment.isascii():
+        if segment.isascii() or len(segment) == 1:
             yield segment.lower(), start, end
-        elif len(segment) == 1:
-            yield segment, start, end
         else:
             for index in range(len(segment) - 1):
                 yield segment[index : index + 2], start + index, start + index + 2
@@ -40,15 +36,8 @@ def matches_required_phrases(text: str, required_terms: Sequence[str]) -> bool:
     """按现有词法匹配全部已验证的必要词组，保留相邻顺序与重复词。"""
     if not required_terms:
         return True
-    tokens = tokenize_text(text)
-    for phrase in required_terms:
-        phrase_tokens = tokenize_text(phrase)
-        if not any(
-            tokens[start : start + len(phrase_tokens)] == phrase_tokens
-            for start in range(len(tokens) - len(phrase_tokens) + 1)
-        ):
-            return False
-    return True
+    tokens = " " + " ".join(tokenize_text(text)) + " "
+    return all(f" {' '.join(tokenize_text(phrase))} " in tokens for phrase in required_terms)
 
 
 def make_snippet(text: str, query_terms: Set[str]) -> tuple[str, bool]:
@@ -58,12 +47,3 @@ def make_snippet(text: str, query_terms: Set[str]) -> tuple[str, bool]:
     hit_start = next(start for term, start, _ in iter_token_spans(text) if term in query_terms)
     start = max(0, min(hit_start - 150, len(text) - 300))
     return text[start : start + 300], False
-
-
-__all__ = [
-    "iter_token_spans",
-    "make_snippet",
-    "matches_required_phrases",
-    "prepare_fts_query",
-    "tokenize_text",
-]

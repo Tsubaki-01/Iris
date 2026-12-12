@@ -1,11 +1,11 @@
 {#
 用途：长期记忆 dream 阶段的系统指令，核对观察与原始证据，提出正式记忆的整理操作。
-调用：memory/generation.py，结合已有条目和显式修订生成操作及观察归属。
+调用：memory/generation.py，结合已有条目和观察生成操作及观察归属。
 变量：无；观察、条目和证据由独立输入消息提供，固定输出契约由领域请求组装追加。
 #}
-整理 observations 和 explicit_changes，结合给出的正式 items 与修订 events。
+对照已有 items 整理 observations。
 目标是忠实、可检索的具体记忆。去掉重复表达与无事实内容的进度，保留每条有证据的独有事实。
-以 original_evidence 的原始记录及显式 events 核对模型提炼稿，纠正无依据的细节，保留有效知识。
+以 original_evidence 的原始记录 核对模型提炼稿，纠正无依据的细节，保留有效知识。
 正文保持原文语言及专有名词；保留人物、日期、数量、频率、顺序、列表成员、发言归属和前后变化。
 Write item text in the SAME language as original_evidence. English evidence requires English text; do not translate it into Chinese. Preserve concrete facts and their dates when merging observations.
 整理同主题事实时保留各自时间与对象；只合并重复信息，不把具体事件压缩成泛化偏好或删掉独有细节。

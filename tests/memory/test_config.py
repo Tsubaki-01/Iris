@@ -15,10 +15,8 @@ import iris.memory.config as memory_config
 from iris.memory import (
     FileMemoryMirror,
     MemoryConfig,
-    MemoryIOExecutionMode,
     MemoryOverviewConfig,
     MemoryService,
-    MemoryStore,
     SQLiteMemoryStore,
     build_memory_service_from_config,
 )
@@ -91,7 +89,7 @@ def test_memory_factory_resolves_disabled_and_injected_sources_without_construct
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, injected: bool
 ) -> None:
     """关闭优先于注入，开启注入也不解析配置路径或改写宿主依赖。"""
-    store = Mock(spec=MemoryStore)
+    store = Mock(spec=SQLiteMemoryStore)
     provider = Mock(spec=CompletionProvider)
     prompt_source = PromptSource(tmp_path / "host-prompts")
     mirror = FileMemoryMirror(tmp_path / "host-mirror")
@@ -130,7 +128,6 @@ def test_memory_factory_resolves_disabled_and_injected_sources_without_construct
     assert service.overview_model == "host-model"
     assert service.overview_config is overview_config
     assert service.prompt_source is prompt_source
-    assert service.io_execution_mode is MemoryIOExecutionMode.INLINE
     assert service.observability is original_observability
     assert store.mock_calls == []
     assert provider.mock_calls == []
@@ -170,7 +167,6 @@ def test_enabled_memory_factory_builds_sqlite_and_binds_generation_dependencies(
     assert service.generation_model == "agent-model"
     assert service.generation_config is config.generation
     assert service.prompt_source is prompt_source
-    assert service.io_execution_mode is MemoryIOExecutionMode.THREAD
     assert provider.mock_calls == []
     assert list(service.mirror.root.rglob("Memory.md")) == []
 
@@ -200,7 +196,7 @@ async def test_memory_wraps_each_raw_provider_once_with_borrowed_observability(
         )
     else:
         service = MemoryService(
-            Mock(spec=MemoryStore),
+            Mock(spec=SQLiteMemoryStore),
             overview_provider=raw,
             generation_provider=raw,
             observability=observability,

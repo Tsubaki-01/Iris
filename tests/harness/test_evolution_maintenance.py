@@ -78,13 +78,9 @@ class ControlledEvolution:
         """显式请求没有原文需要准入。"""
         return EvolutionLearningReadiness(())
 
-    async def ahas_pending_recovery(self) -> bool:
-        """首次自动调度有一项既有工作，完成后不凭空再产生。"""
-        return self.calls == 0
-
     async def ahas_pending_revisions(self, *, scope: EvolutionMaintenanceScope) -> bool:
-        """独立调度替身不创建 B 请求。"""
-        return False
+        """首次自动调度有一个待修订请求，完成后不再产生。"""
+        return self.calls == 0
 
     async def alist_pending_sessions(self) -> tuple[EvolutionSession, ...]:
         """调度测试没有宿主会话请求。"""

@@ -9,8 +9,6 @@ import pytest
 from iris.memory import (
     MemoryArtifactRef,
     MemoryEpisode,
-    MemoryEvent,
-    MemoryEventType,
     MemoryEvidenceRef,
     MemoryItem,
     MemoryItemKind,
@@ -20,7 +18,6 @@ from iris.memory import (
     MemorySearchQuery,
     MemorySearchResponse,
     MemoryService,
-    MemoryStore,
     SQLiteMemoryStore,
 )
 from iris.memory.generation_models import (
@@ -35,13 +32,11 @@ from iris.memory.generation_models import (
 
 def _add(store: SQLiteMemoryStore, text: str, **values: Any) -> MemoryItem:
     item = MemoryItem(text=text, **values)
-    return store.add_item(
-        item, event=MemoryEvent(namespace=item.namespace, event_type=MemoryEventType.ADD)
-    )
+    return store.add_item(item)
 
 
 def _flush_observation(
-    store: MemoryStore, episode: MemoryEpisode, *, text: str
+    store: SQLiteMemoryStore, episode: MemoryEpisode, *, text: str
 ) -> MemoryObservation:
     """通过真实 flush 事务保存观察，供读取侧契约测试复用。"""
     record = episode.records[0]

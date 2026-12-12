@@ -1,17 +1,6 @@
 """项目经验学习的轻量配置与材料契约。"""
 
 from .config import EvolutionConfig
-from .history import (
-    EvolutionHistoryCursor,
-    ProposedIssueSummary,
-    PublicationDocument,
-    PublicationHistoryEntry,
-    PublicationPage,
-    PublicationRecord,
-    PublicationSummary,
-    RevisionRequestPage,
-    RevisionRequestSummary,
-)
 from .models import (
     EvolutionCaptureBlock,
     EvolutionLearningReadiness,
@@ -34,32 +23,9 @@ from .models import (
 )
 
 __all__ = [
-    "EvolutionHistoryCursor",
-    "ProposedIssueSummary",
-    "PublicationDocument",
-    "PublicationHistoryEntry",
-    "PublicationPage",
-    "PublicationRecord",
-    "PublicationSummary",
-    "RevisionRequestPage",
-    "RevisionRequestSummary",
-    "EvolutionConfig",
-    "EvolutionCaptureBlock",
-    "EvolutionLearningReadiness",
-    "EvolutionLearningSource",
-    "EvolutionMaintenanceScope",
-    "EvolutionMaterial",
-    "EvolutionRange",
-    "EvolutionRecord",
-    "EvolutionResult",
-    "EvolutionSource",
-    "EvolutionSourceState",
-    "PendingMaterials",
-    "EvolutionSession",
-    "ExperienceOrigin",
-    "HostOrigin",
-    "RevisionEvidence",
-    "RevisionItem",
-    "RevisionRequest",
-    "RevisionTarget",
+    "EvolutionConfig", "EvolutionCaptureBlock", "EvolutionLearningReadiness",
+    "EvolutionLearningSource", "EvolutionMaintenanceScope", "EvolutionMaterial", "EvolutionRange",
+    "EvolutionRecord", "EvolutionResult", "EvolutionSession", "EvolutionSource",
+    "EvolutionSourceState", "ExperienceOrigin", "HostOrigin", "PendingMaterials",
+    "RevisionEvidence", "RevisionItem", "RevisionRequest", "RevisionTarget",
 ]

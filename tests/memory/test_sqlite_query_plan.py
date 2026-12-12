@@ -16,7 +16,6 @@ from iris.memory import (
     "operation",
     [
         lambda store, namespace, limit: store.list_items([namespace], limit=limit),
-        lambda store, namespace, limit: store.list_events(namespace, limit=limit),
         lambda store, namespace, limit: store.list_observations(namespace, limit=limit),
     ],
 )

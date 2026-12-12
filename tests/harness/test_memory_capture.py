@@ -37,8 +37,6 @@ from iris.memory import (
     SQLiteMemoryStore,
 )
 from iris.memory.generation_models import (
-    DreamPlan,
-    GenerationResult,
     MemoryCaptureSource,
     MemoryGenerationConfig,
 )
@@ -322,39 +320,6 @@ async def test_recovery_terminal_without_activation_seals_memory_source(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("budget_changed", [False, True])
-async def test_automatic_cycle_reopens_only_changed_budget_blocked_input(
-    tmp_path: Path,
-    budget_changed: bool,
-) -> None:
-    """预算变化由持锁的领域周期处理，准备阶段不写生成状态。"""
-    runner, service = _runner(tmp_path, StaticProvider(), idle_seconds=0)
-    generation = BlockingProvider()
-    service.generation_provider = generation
-    service.overview_provider = StaticProvider(
-        text_response('{"core_facts":"项目使用 uv","knowledge_scope":"项目约定"}')
-    )
-    item = service.remember(MemoryWriteInput(text="项目使用 uv", reason="项目约定"))
-    snapshot = service.store.read_dream_snapshot("project")
-    budget = service.generation_config.dream_input_budget_tokens
-    assert service.store.block_dream(
-        snapshot,
-        reason="完整材料超限",
-        budget=100 if budget_changed else budget,
-        dependency_item_ids=[item.id],
-    )
-    await runner.aprepare()
-    if budget_changed:
-        await asyncio.wait_for(generation.started.wait(), 2)
-    else:
-        await asyncio.sleep(0.05)
-    state = service.generation_state("project")
-    assert state.pending_changes == int(budget_changed)
-    assert state.blocked_changes == int(not budget_changed)
-    await _close_runner(runner)
-
-
-@pytest.mark.asyncio
 async def test_long_active_run_blocks_generation_past_idle(tmp_path: Path) -> None:
     """真实 runner 的完整调用范围覆盖长期 provider 等待，不能仅依据最近输入时间。"""
     provider = BlockingProvider()
@@ -436,15 +401,6 @@ async def test_external_service_revision_during_overview_schedules_republication
     runner._maintenance.coordinator.idle_seconds = 0.01
     item = service.remember(MemoryWriteInput(text="旧事实", reason="初始化"))
 
-    def consume_explicit(target: MemoryService) -> None:
-        snapshot = target.store.read_dream_snapshot("project")
-        assert target.store.commit_dream(
-            snapshot,
-            DreamPlan(),
-            result=GenerationResult(namespace="project", stage="dream", status="completed"),
-        )
-
-    consume_explicit(service)
     peer = MemoryService(SQLiteMemoryStore(tmp_path / "memory.db"), mirror=service.mirror)
 
     class UpdatingOverviewProvider(StaticProvider):
@@ -452,7 +408,6 @@ async def test_external_service_revision_during_overview_schedules_republication
             self.requests.append(request)
             if len(self.requests) == 1:
                 peer.update(item.id, "project", MemoryItemPatch(text="新事实"), reason="外部修正")
-                consume_explicit(peer)
             return text_response(
                 json.dumps({"core_facts": "当前事实", "knowledge_scope": "项目事实"})
             )

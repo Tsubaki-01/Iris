@@ -1,12 +1,14 @@
-"""自动维护须保留调大预算后恢复已有受阻材料的正常路径。"""
+"""自动维护在预算不足时保留待处理观察，宿主重启后按当前资格处理。"""
 
 import asyncio
 from pathlib import Path
 
 import pytest
 
+from iris.exceptions import IrisMemoryError
 from iris.harness import AgentRunner, MaintenanceCoordinator, MemoryMaintenanceBinding
 from iris.lifecycle import AgentRunRequest
+from iris.memory import MemoryObserveInput
 from iris.memory.generation_models import (
     MemoryCycleResult,
     MemoryLearningReadiness,
@@ -17,7 +19,6 @@ from iris.store import InMemoryLifecycleStore, SQLiteStore
 from iris.tools import ToolCapability, ToolRegistry
 
 from ..memory.test_generation import Provider, flush_one, service
-from ..memory.test_generation_store import _episode, _flush
 from .fakes import StaticProvider, build_runtime, tool_response
 from .test_maintenance_coordinator import configured_runner, memory_service
 
@@ -38,18 +39,18 @@ def _ignore_observation(payload: dict[str, object]) -> dict[str, object]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("budget", [1, 32000])
-async def test_reopened_host_retries_blocked_observation_only_after_budget_change(
+async def test_reopened_host_processes_pending_observation_with_current_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
 ) -> None:
-    """仅有 blocked 的库重新装配后应识别新预算，同预算不产生空维护周期。"""
-    provider = Provider(_ignore_observation)
-    original = service(tmp_path, provider, dream_input_budget_tokens=1)
-    _flush(original.store, _episode(original.store))
-    assert (await original.dream("project")).status == "blocked"
-    before = original.generation_state("project")
-    assert before.pending_episodes == before.pending_observations == before.pending_changes == 0
-    assert before.blocked_observations == 1 and provider.requests == []
+    """超预算的观察保持待处理，重启后仅在预算足够时发起模型调用。"""
+    original = service(tmp_path, Provider(flush_one), dream_input_budget_tokens=1)
+    original.observe(MemoryObserveInput(text="本项目使用 uv"))
+    await original.flush("project")
+    with pytest.raises(IrisMemoryError):
+        await original.dream("project")
+    assert original.generation_state("project").pending_observations == 1
 
+    provider = Provider(_ignore_observation)
     reopened = service(tmp_path, provider, dream_input_budget_tokens=budget)
     first_probe = asyncio.Event()
     read = reopened.aread_learning_readiness
@@ -84,8 +85,11 @@ async def test_reopened_host_retries_blocked_observation_only_after_budget_chang
             while coordinator._task is not None:
                 await asyncio.sleep(0)
         if budget == 1:
-            assert cycles == [] and provider.requests == []
-            assert reopened.generation_state("project").blocked_observations == 1
+            assert len(cycles) == 1 and not provider.requests
+            assert [(item.stage, item.status) for item in cycles[0].results] == [
+                ("dream", "failed")
+            ]
+            assert reopened.generation_state("project").pending_observations == 1
         else:
             assert len(cycles) == len(provider.requests) == 1
             assert [(result.stage, result.status) for result in cycles[0].results] == [
@@ -93,20 +97,17 @@ async def test_reopened_host_retries_blocked_observation_only_after_budget_chang
             ]
             assert not cycles[0].has_more
             after = reopened.generation_state("project")
-            assert after.blocked_observations == after.pending_observations == 0
+            assert after.pending_observations == 0
     finally:
         await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_changed_budget_retries_after_lifecycle_only_waiting_recovery(
+async def test_pending_observation_resumes_after_lifecycle_only_waiting_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """新预算先受 WAITING 阻止，只有生命周期恢复时仍能重新判断受阻材料。"""
+    """待处理观察遵守原始会话资格，生命周期恢复即可继续整理。"""
     original = memory_service(tmp_path / "memory.db", Provider(flush_one))
-    original.generation_config = original.generation_config.model_copy(
-        update={"dream_input_budget_tokens": 1}
-    )
     lifecycle_path = tmp_path / "lifecycle.db"
     runner = configured_runner(tmp_path, original, store=SQLiteStore(lifecycle_path))
     previous = MaintenanceCoordinator(idle_seconds=3600)
@@ -119,7 +120,7 @@ async def test_changed_budget_retries_after_lifecycle_only_waiting_recovery(
     try:
         await runner.start(AgentRunRequest(input="本项目使用 uv", session_id="shared"))
         assert (await original.flush("project")).status == "completed"
-        assert (await original.dream("project")).status == "blocked"
+        assert original.generation_state("project").pending_observations == 1
         assert original.generation_state("project").pending_episodes == 0
         original.mirror.rebuild_from_store(original.store, "project")
     finally:
@@ -166,13 +167,11 @@ async def test_changed_budget_retries_after_lifecycle_only_waiting_recovery(
                 await asyncio.sleep(0)
         assert provider.requests == []
         before = reopened.store.read_learning_readiness("project")
-        assert before.sources == () and not before.has_pending_derived
+        assert before.sources == () and before.has_pending_derived
         await peer.cancel(waiting.run.run_id)
         assert reopened.store.read_learning_readiness("project") == before
         async with asyncio.timeout(3):
-            while (
-                state := reopened.generation_state("project")
-            ).blocked_observations or state.pending_observations:
+            while reopened.generation_state("project").pending_observations:
                 await asyncio.sleep(0.01)
         assert len(provider.requests) == 1
         assert reopened.generation_state("project").pending_observations == 0

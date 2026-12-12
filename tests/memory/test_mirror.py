@@ -13,22 +13,28 @@ from iris.memory import (
     FileMemoryMirror,
     MemoryArtifactRef,
     MemoryCategory,
+    MemoryEvidenceRef,
     MemoryItemKind,
     MemoryItemPatch,
+    MemoryObserveInput,
     MemoryService,
     MemoryWriteInput,
     SQLiteMemoryStore,
     namespace_key,
 )
-from iris.memory.files import BODY_PATHS
+from iris.memory.mirror import BODY_PATHS
 
 
 def test_body_preserves_artifact_references_and_saved_business_metadata(tmp_path: Path) -> None:
     mirror = FileMemoryMirror(tmp_path / "mirror")
     service = MemoryService(SQLiteMemoryStore(tmp_path / "memory.db"), mirror=mirror)
+    episode = service.observe(MemoryObserveInput(text="交接"))
+    ref = MemoryEvidenceRef(kind="episode", source_id=episode.id,
+                            record_id=episode.records[0].id, end=2)
     item = service.remember(
         MemoryWriteInput(
             text="需求文档已整理",
+            evidence=(ref,),
             reason="保留交接依据",
             category=MemoryCategory.TASK,
             kind=MemoryItemKind.TASK_STATE,
@@ -71,7 +77,6 @@ def test_body_keeps_raw_markdown_and_escapes_folded_metadata(tmp_path: Path) -> 
     body = (mirror.namespace_directory("project") / "User/user.md").read_text(encoding="utf-8")
     assert text in body
     assert body.index(text) < body.index("<details>")
-    assert item.evidence[0].source_id in body
     assert "message&lt;1&gt;" in body
     assert "&lt;约定&gt;" in body
     assert body.count("</details>") == 1

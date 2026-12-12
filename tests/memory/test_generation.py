@@ -6,7 +6,6 @@ import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -23,13 +22,14 @@ from iris.memory import (
     MemorySourceType,
     MemoryWriteInput,
     SQLiteMemoryStore,
-    _prompts,
 )
 from iris.memory.generation import _DreamResponse, _flush_input, _FlushResponse
 from iris.memory.generation_models import EpisodeCursor, EpisodeProgress, EpisodeSlice
 from iris.message import LLMRequest, LLMResponse, TextBlock
 from iris.observability.service import Observability
 from iris.prompts import PromptSource
+
+from .test_generation_store import _episode, _flush
 
 
 class Provider:
@@ -73,6 +73,16 @@ def flush_one(source: dict[str, object]) -> dict[str, object]:
     }
 
 
+def ignore_batch(source: dict[str, object]) -> dict[str, object]:
+    """模型逐条解释忽略原因。"""
+    return {
+        "operations": [],
+        "resolutions": [
+            {"observation_id": item["id"], "reason": "无需修改"} for item in source["observations"]
+        ],
+    }
+
+
 def service(
     tmp_path: Path,
     provider: Provider,
@@ -104,9 +114,7 @@ async def test_generation_output_budgets_reach_stage_requests(
 ) -> None:
     """默认额度与显式覆盖分别用于对应阶段，不混用主请求预算。"""
     provider = Provider(
-        lambda source: (
-            {"observations": []} if "records" in source else {"operations": [], "resolutions": []}
-        )
+        lambda source: flush_one(source) if "records" in source else ignore_batch(source)
     )
     memory = service(tmp_path, provider, **budgets)
     memory.observe(MemoryObserveInput(text="本次经历"))
@@ -124,14 +132,14 @@ async def test_generation_purposes_and_results_belong_only_to_a_memory_cycle(
     in_cycle: bool,
 ) -> None:
     observation, exporter = observability
-    provider = Provider(lambda _: {"observations": []})
+    provider = Provider(flush_one)
     memory = service(tmp_path, provider, observability=observation)
     memory.observe(MemoryObserveInput(text="记录原文"))
     with observation.bind({"iris.maintenance.kind": "memory"} if in_cycle else {}):
         with observation.scope("owner") as owner:
             assert (await memory.flush("project")).status == "completed"
             memory.remember(MemoryWriteInput(text="保留事实", reason="seed"))
-            provider.respond = lambda _: {"operations": [], "resolutions": []}
+            provider.respond = ignore_batch
             assert (await memory.dream("project")).status == "completed"
     flush_span, dream_span, owner_span = exporter.get_finished_spans()
     assert flush_span.attributes["iris.model.purpose"] == "memory_flush"
@@ -146,27 +154,60 @@ async def test_generation_purposes_and_results_belong_only_to_a_memory_cycle(
 
 
 @pytest.mark.asyncio
-async def test_budget_blocked_records_domain_result_without_model_error(
-    tmp_path: Path,
-    observability: tuple[Observability, InMemorySpanExporter],
-) -> None:
-    observation, exporter = observability
-    provider = Provider(lambda _: {"operations": [], "resolutions": []})
-    memory = service(tmp_path, provider, observability=observation, dream_input_budget_tokens=5000)
-    memory.remember(MemoryWriteInput(text="large fact " * 2000, reason="大段材料"))
-    with observation.bind({"iris.maintenance.kind": "memory"}), observation.scope("cycle"):
-        result = await memory.dream("project")
-    assert result.status == "blocked"
-    assert provider.requests == []
-    [cycle] = exporter.get_finished_spans()
-    assert cycle.status.status_code is StatusCode.UNSET
-    [event] = cycle.events
-    assert event.attributes["iris.maintenance.stage"] == "dream"
-    assert event.attributes["iris.maintenance.status"] == "blocked"
+async def test_dream_splits_large_batches_and_keeps_remaining_inputs(tmp_path: Path) -> None:
+    """预算只容纳一条时，每轮提交选中的观察，下一轮继续。"""
+    class BatchProvider(Provider):
+        def estimate_input_tokens(self, request: LLMRequest) -> int:
+            return len(json.loads(request.messages[1].text)["observations"])
+
+    provider = BatchProvider(ignore_batch)
+    memory = service(tmp_path, provider, dream_input_budget_tokens=1)
+    observations = [_flush(memory.store, _episode(memory.store)) for _ in range(2)]
+    first = await memory.dream("project")
+    assert first.has_more and memory.generation_state("project").pending_observations == 1
+    second = await memory.dream("project")
+    assert not second.has_more
+    assert first.input_ids + second.input_ids == tuple(o.id for o in observations)
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["flush", "dream", "block"])
+@pytest.mark.parametrize("invalid", ["foreign_evidence", "missing_resolution", "retired_target"])
+async def test_invalid_dream_preserves_pending_observations_and_items(
+    tmp_path: Path, invalid: str
+) -> None:
+    """模型引用超出本批或未交代观察去向时整批不提交。"""
+    provider = Provider(ignore_batch)
+    memory = service(tmp_path, provider)
+    item = memory.remember(MemoryWriteInput(text="使用 uv", reason="seed"))
+    observation = _flush(memory.store, _episode(memory.store))
+    action = {"action": "delete", "target_id": item.id, "reason": "过期"}
+    resolution = {"observation_id": observation.id, "target_id": item.id, "reason": "归入"}
+    if invalid == "foreign_evidence":
+        action.update(action="support", evidence=["unknown"])
+    provider.respond = lambda _: {
+        "operations": [action],
+        "resolutions": [] if invalid == "missing_resolution" else [resolution],
+    }
+    with pytest.raises(IrisMemoryError, match="dream"):
+        await memory.dream("project")
+    assert memory.generation_state("project").pending_observations == 1
+    assert memory.list_items(["project"]) == [item]
+
+
+@pytest.mark.asyncio
+async def test_oversize_observation_remains_pending(tmp_path: Path) -> None:
+    provider = Provider(ignore_batch)
+    memory = service(tmp_path, provider, dream_input_budget_tokens=1)
+    _flush(memory.store, _episode(memory.store))
+    with pytest.raises(IrisMemoryError, match="预算"):
+        await memory.dream("project")
+    assert provider.requests == []
+    assert memory.generation_state("project").pending_observations == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["flush", "dream"])
 async def test_generation_conflict_keeps_domain_status_and_actual_model_calls(
     tmp_path: Path,
     observability: tuple[Observability, InMemorySpanExporter],
@@ -175,28 +216,22 @@ async def test_generation_conflict_keeps_domain_status_and_actual_model_calls(
 ) -> None:
     observation, exporter = observability
     provider = Provider(
-        lambda _: (
-            {"observations": []} if boundary == "flush" else {"operations": [], "resolutions": []}
-        )
+        lambda source: {"observations": []} if boundary == "flush" else ignore_batch(source)
     )
     memory = service(tmp_path, provider, observability=observation, dream_input_budget_tokens=5000)
     if boundary == "flush":
         memory.observe(MemoryObserveInput(text="原文"))
     else:
-        memory.remember(
-            MemoryWriteInput(
-                text="large fact " * 2000 if boundary == "block" else "fact", reason="seed"
-            )
-        )
+        _flush(memory.store, _episode(memory.store))
     monkeypatch.setattr(
         memory.store,
-        "block_dream" if boundary == "block" else f"commit_{boundary}",
+        f"commit_{boundary}",
         lambda *args, **kwargs: False,
     )
     with observation.bind({"iris.maintenance.kind": "memory"}), observation.scope("cycle"):
         result = await (memory.flush("project") if boundary == "flush" else memory.dream("project"))
     assert result.status == "conflict"
-    assert len(provider.requests) == int(boundary != "block")
+    assert len(provider.requests) == 1
     *models, cycle = exporter.get_finished_spans()
     assert len(models) == len(provider.requests)
     assert cycle.status.status_code is StatusCode.UNSET
@@ -648,18 +683,14 @@ async def test_invalid_evidence_does_not_consume_episode(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_explicit_no_change_is_consumed_without_revision_churn(tmp_path: Path) -> None:
+async def test_explicit_writes_do_not_schedule_dream(tmp_path: Path) -> None:
     provider = Provider(lambda _: {"operations": [], "resolutions": []})
     memory = service(tmp_path, provider)
     memory.remember(MemoryWriteInput(text="项目使用 uv", reason="明确写入"))
     revision = memory.generation_state("project").item_revision
-    assert memory.generation_state("project").pending_changes == 1
-    result = await memory.dream("project")
-    assert result.status == "completed"
-    assert result.counts["processed_changes"] == result.counts["unchanged"] == 1
-    assert result.counts["processed_observations"] == 0
-    state = memory.generation_state("project")
-    assert state.pending_changes == 0 and state.item_revision == revision
+    assert (await memory.dream("project")).status == "empty"
+    assert provider.requests == []
+    assert memory.generation_state("project").item_revision == revision
 
 
 @pytest.mark.asyncio
@@ -680,30 +711,6 @@ async def test_readback_only_records_are_consumed_without_model_call(tmp_path: P
     result = await memory.flush("project")
     assert result.counts["observations"] == 0 and provider.requests == []
     assert memory.generation_state("project").pending_episodes == 0
-
-
-@pytest.mark.asyncio
-async def test_large_explicit_change_is_blocked_but_unrelated_small_change_advances(
-    tmp_path: Path,
-) -> None:
-    provider = Provider(lambda _: {"operations": [], "resolutions": []})
-    memory = service(tmp_path, provider, dream_input_budget_tokens=5000)
-    memory.remember(MemoryWriteInput(text="large fact " * 2000, reason="大段有效材料"))
-    memory.remember(MemoryWriteInput(text="独立的小事实", reason="独立材料"))
-    with patch.object(
-        _prompts, "render_memory_prompt", wraps=_prompts.render_memory_prompt
-    ) as render:
-        result = await memory.dream("project")
-    assert render.call_count == 1
-    assert result.status == "completed" and result.counts["blocked"] == 1
-    state = memory.generation_state("project")
-    assert state.blocked_changes == 1 and state.pending_changes == 0
-    source = json.loads(provider.requests[0].messages[1].text)
-    assert len(source["explicit_changes"]) == 1
-    assert "独立的小事实" in provider.requests[0].messages[1].text
-    assert "large fact" not in provider.requests[0].messages[1].text
-    assert (await memory.dream("project")).status == "empty"
-    assert len(provider.requests) == 1
 
 
 @pytest.mark.asyncio

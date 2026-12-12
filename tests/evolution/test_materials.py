@@ -86,7 +86,7 @@ def _issue(source: EvolutionSource, *, item_id: str = "issue") -> RevisionItem:
 
 
 def body_count(store: EvolutionMaterialStore) -> int:
-    """读取仍待消费的唯一消息数量，不计历史档案保留的正文。"""
+    """读取仍待消费的唯一消息数量。"""
     with sqlite3.connect(store.path) as database:
         return database.execute(
             "SELECT count(*) FROM messages m JOIN sources s ON s.source_key=m.source_key "
@@ -291,7 +291,10 @@ def test_consume_rolls_back_progress_issue_and_cleanup(tmp_path: Path, failure: 
     restarted = EvolutionMaterialStore(tmp_path)
     assert restarted.register_source(source, 2).consumed_until == 2
     assert restarted.read_pending(allowed_sources=allowed).items == selected
-    assert restarted.get_revision_request(issue.id) is None
+    assert not restarted.has_pending_revisions(
+        allowed_sources=allowed, allowed_sessions=frozenset(),
+        allowed_targets=frozenset({("prompt", "compaction")}),
+    )
     assert body_count(restarted) == 2
 
 
@@ -327,8 +330,10 @@ def test_failed_request_settlement_keeps_request_pending(tmp_path: Path) -> None
     with pytest.raises(IrisEvolutionError, match="settlement interrupted"):
         store.settle_revision(item.id, EvolutionResult(status="no_change", stage="revision"))
     assert store.revision_result(item.id) is None
-    assert store.list_revision_requests().items[0].status is None
-    assert store.get_revision_request(item.id) == item
+    assert store.read_pending_revisions(
+        allowed_sources=frozenset(), allowed_sessions=frozenset(),
+        allowed_targets=frozenset({("prompt", "compaction")}),
+    ) == (item,)
 
 
 def test_failed_step_retains_pending_and_corrupt_progress_fails_at_load(tmp_path: Path) -> None:

@@ -37,7 +37,6 @@ def _deny_large_columns(monkeypatch: pytest.MonkeyPatch) -> None:
             if action == sqlite3.SQLITE_READ and (
                 (table == "messages" and column == "records_json")
                 or (table == "requests" and column == "payload")
-                or table == "publication_details"
             ):
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK

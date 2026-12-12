@@ -13,8 +13,6 @@ from iris.hitl import PermissionInteractionResponse
 from iris.lifecycle import AgentRunRequest, RunEventKind, RunStopReason, ToolCallPhase
 from iris.memory import (
     MemoryAccessPolicy,
-    MemoryEvent,
-    MemoryIOExecutionMode,
     MemoryItem,
     MemoryService,
     SQLiteMemoryStore,
@@ -85,7 +83,7 @@ async def test_cancelled_thread_write_keeps_unknown_outcome_and_does_not_replay(
 ) -> None:
     """后台数据库写入不会随协程取消回滚，已 claim 的不确定结果必须保持 unknown。"""
     memory_store = SQLiteMemoryStore(tmp_path / "memory.db")
-    service = MemoryService(memory_store, io_execution_mode=MemoryIOExecutionMode.THREAD)
+    service = MemoryService(memory_store)
     registry = register_memory_tools(
         service=service,
         access_policy_factory=lambda _: MemoryAccessPolicy(),
@@ -113,8 +111,8 @@ async def test_cancelled_thread_write_keeps_unknown_outcome_and_does_not_replay(
     finished = threading.Event()
     original = memory_store.add_item
 
-    def delayed_return(item: MemoryItem, *, event: MemoryEvent) -> MemoryItem:
-        stored = original(item, event=event)
+    def delayed_return(item: MemoryItem) -> MemoryItem:
+        stored = original(item)
         committed.set()
         release.wait(timeout=5)
         finished.set()
