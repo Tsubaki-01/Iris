@@ -56,7 +56,7 @@ async def test_cycle_returns_completed_dream_revision(tmp_path: Path) -> None:
     )
     (result,) = cycle.results
     stored = next(
-        item for item in service.list_generation_results("project").items if item.id == result.id
+        item for item in service.generation_state("project").latest_results if item.id == result.id
     )
     assert result.status == "completed" and result.stage == "dream"
     assert (

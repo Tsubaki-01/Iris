@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from ..evolution.materials import EvolutionMaterialStore
 from ..evolution.service import EvolutionService
@@ -11,7 +11,6 @@ from ..exceptions import IrisConfigError, IrisError, IrisRunPersistenceError
 from ..memory import MemoryService
 from ..memory.config import MemoryConfig
 from ..memory.mirror import FileMemoryMirror
-from ..memory.sqlite import SQLiteMemoryStore
 from .recovery_models import (
     EvolutionStateSnapshot,
     MemoryStateSnapshot,
@@ -35,8 +34,6 @@ def describe_memory_state(
     service: MemoryService, *, workspace: Path, namespace: str
 ) -> MemoryStateSnapshot:
     """投影本次输入的实际内置 Memory 资源。"""
-    if not isinstance(service.store, SQLiteMemoryStore):
-        raise IrisConfigError("环境恢复要求 SQLiteMemoryStore")
     if service.mirror is not None and not isinstance(service.mirror, FileMemoryMirror):
         raise IrisConfigError("环境恢复要求 FileMemoryMirror")
     return MemoryStateSnapshot.model_construct(
@@ -148,8 +145,7 @@ def backup_state_snapshots(
     try:
         for state in states:
             if state.role == "memory":
-                store = cast(SQLiteMemoryStore, runner.runtime.environment.memory_service.store)
-                store.backup(files.memory_backup)
+                runner.runtime.environment.memory_service.store.backup(files.memory_backup)
             else:
                 runner._maintenance.project.binding.service.store.backup(files.evolution_backup)
     except IrisError as exc:

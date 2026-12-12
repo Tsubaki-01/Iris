@@ -14,8 +14,6 @@ from iris.exceptions import IrisMemoryError, IrisTemplateError
 from iris.memory import (
     FileMemoryMirror,
     MemoryCategory,
-    MemoryEvent,
-    MemoryEventType,
     MemoryItem,
     MemoryItemPatch,
     MemoryObserveInput,
@@ -85,11 +83,8 @@ async def test_generation_uses_complete_active_namespace_and_two_part_overview(
     service = _service(tmp_path, provider, **budgets)
     for index in range(105):
         service.store.add_item(
-            item := MemoryItem(
+            MemoryItem(
                 namespace="研究 / A", text=f"正文-{index}", category=MemoryCategory.REFERENCE
-            ),
-            event=MemoryEvent(
-                namespace=item.namespace, event_type=MemoryEventType.ADD, item_id=item.id
             ),
         )
     service.remember(MemoryWriteInput(namespace="other", text="private-secret", reason="seed"))

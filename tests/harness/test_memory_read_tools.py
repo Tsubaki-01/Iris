@@ -230,7 +230,7 @@ async def test_model_controls_search_fetch_and_results_remain_normal_history(
         assert fetched == {"item": current.model_dump(mode="json")}
         assert fetched["item"]["metadata"] == {"version": 2}
         assert fetched["item"]["source_id"] == "correction-message"
-        assert current.evidence != item.evidence
+        assert fetched["item"]["evidence"] == []
         assert "warning" not in fetched
     assert session.context_window is not None
     assert "项目部署版本与配置" in provider.requests[0].messages[0].text

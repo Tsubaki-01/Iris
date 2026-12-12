@@ -8,8 +8,6 @@ from iris.exceptions import IrisMemoryError
 from iris.memory import (
     FileMemoryMirror,
     MemoryCategory,
-    MemoryEvent,
-    MemoryEventType,
     MemoryItem,
     MemoryItemPatch,
     MemoryObserveInput,
@@ -21,7 +19,7 @@ from iris.memory import (
 )
 
 
-def test_observe_writes_episode_and_event_only(tmp_path: Path) -> None:
+def test_observe_writes_pending_episode_only(tmp_path: Path) -> None:
     mirror = FileMemoryMirror(tmp_path / "mirror")
     service = MemoryService(SQLiteMemoryStore(tmp_path / "memory.db"), mirror=mirror)
     namespace = "project"
@@ -43,10 +41,6 @@ def test_observe_writes_episode_and_event_only(tmp_path: Path) -> None:
     assert service.store.get_episode(episode.id, namespace) == episode
     assert service.store.list_pending_episodes(namespace)[0].episode == episode
     assert service.list_items([namespace]) == []
-    events = service.list_events(namespace)
-    assert [(event.event_type, event.episode_id) for event in events] == [
-        (MemoryEventType.OBSERVE, episode.id)
-    ]
     assert not mirror.root.exists()
 
 
@@ -93,15 +87,7 @@ def test_sqlite_search_keeps_full_namespace_isolation(tmp_path: Path) -> None:
     owner_namespace = "private-a"
     other_namespace = "private-b"
     item = MemoryItem(namespace=owner_namespace, text="只有 agent-a 能看到")
-    store.add_item(
-        item,
-        event=MemoryEvent(
-            namespace=owner_namespace,
-            event_type=MemoryEventType.ADD,
-            item_id=item.id,
-            reason="test seed",
-        ),
-    )
+    store.add_item(item)
 
     assert store.search(MemorySearchQuery(query="agent-a"), [other_namespace]).items == ()
 

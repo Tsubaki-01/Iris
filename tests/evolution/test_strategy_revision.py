@@ -33,7 +33,6 @@ from .test_project_skill import eligible_session, prepare
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from iris.evolution.history import PublicationRecord
 
 
 @pytest.mark.asyncio
@@ -452,9 +451,8 @@ async def test_revision_cancelled_after_commit_reports_original_result_once(
         revision: RevisionItem,
         candidate: PreparedRevision,
         usage: dict[str, int],
-        publication: PublicationRecord,
     ) -> EvolutionResult:
-        result = original(revision, candidate, usage, publication)
+        result = original(revision, candidate, usage)
         committed.append(result)
         entered.set()
         release.wait()

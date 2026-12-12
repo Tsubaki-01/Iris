@@ -21,7 +21,6 @@ from iris.lifecycle import AgentRunRequest, LifecycleStore
 from iris.memory import MemoryObserveInput, MemoryService, MemoryWriteInput, SQLiteMemoryStore
 from iris.memory.generation_models import MemoryGenerationConfig
 from iris.memory.mirror import FileMemoryMirror
-from iris.memory.service import MemoryIOExecutionMode
 from iris.message import LLMRequest, LLMResponse, ToolUseBlock
 from iris.observability.service import Observability
 from iris.prompts import PromptSource
@@ -29,6 +28,7 @@ from iris.store import InMemoryLifecycleStore, SQLiteStore
 from iris.tools import ToolCapability, ToolRegistry
 from iris.utils.generation_worker import generation_worker
 
+from ..memory.test_generation import flush_one
 from .fakes import StaticProvider, build_runtime, text_response, tool_response
 
 
@@ -36,7 +36,6 @@ def memory_service(
     path: Path,
     provider: StaticProvider | None = None,
     *,
-    io_mode: MemoryIOExecutionMode = MemoryIOExecutionMode.INLINE,
     observability: Observability | None = None,
 ) -> MemoryService:
     """创建完整自动生成依赖。"""
@@ -49,7 +48,6 @@ def memory_service(
         prompt_source=PromptSource.initialize(path.parent),
         overview_provider=provider,
         overview_model="overview",
-        io_execution_mode=io_mode,
         observability=observability,
     )
 
@@ -75,7 +73,6 @@ async def test_memory_worker_resets_ended_trace_but_keeps_business_context(
     service = memory_service(
         tmp_path / "memory.db",
         Generation(),
-        io_mode=MemoryIOExecutionMode.THREAD,
         observability=observation,
     )
     service.observe(MemoryObserveInput(text="待整理材料"))
@@ -273,7 +270,7 @@ async def test_real_worker_drain_retains_slot_and_os_lock(
                 released_at.append(time_ns())
 
     monkeypatch.setattr(maintenance_module, "FileLock", ObservedLock)
-    service = memory_service(tmp_path / "memory.db", io_mode=MemoryIOExecutionMode.THREAD)
+    service = memory_service(tmp_path / "memory.db")
     service.observe(MemoryObserveInput(text="待整理"))
     read_sources = service.store.read_learning_readiness
     drained_at: list[int] = []
@@ -567,6 +564,9 @@ async def test_overview_failure_does_not_retry_after_own_dream_notification(tmp_
                 failed.set()
                 raise RuntimeError("overview provider unavailable")
             source = json.loads(request.messages[1].text)
+            if "records" in source:
+                return text_response(json.dumps(flush_one(source)))
+            observation = source["observations"][0]
             return text_response(
                 json.dumps(
                     {
@@ -576,17 +576,24 @@ async def test_overview_failure_does_not_retry_after_own_dream_notification(tmp_
                                 "target_id": source["items"][0]["id"],
                                 "text": "提炼后的确认事实",
                                 "reason": "整理用户指定的事实",
-                                "evidence": [source["events"][0]["ref"]],
+                                "evidence": observation["evidence"],
                             }
                         ],
-                        "resolutions": [],
+                        "resolutions": [
+                            {
+                                "observation_id": observation["id"],
+                                "target_id": source["items"][0]["id"],
+                                "reason": "补充原有知识",
+                            }
+                        ],
                     }
                 )
             )
 
     provider = Provider()
     service = memory_service(tmp_path / "memory.db", provider)
-    service.remember(MemoryWriteInput(text="已确认事实", reason="用户指定"))
+    service.remember(MemoryWriteInput(text="本项目使用 uv", reason="用户指定"))
+    service.observe(MemoryObserveInput(text="本项目使用 uv"))
     runner = configured_runner(tmp_path, service)
     coordinator = MaintenanceCoordinator(idle_seconds=0, min_pending_runs=1)
     runner.bind_maintenance(
@@ -598,12 +605,13 @@ async def test_overview_failure_does_not_retry_after_own_dream_notification(tmp_
     await runner.aprepare()
     await asyncio.wait_for(failed.wait(), 2)
     await asyncio.sleep(0.05)
-    assert [request.model for request in provider.requests] == ["generation", "overview"]
+    expected = ["generation", "generation", "overview"]
+    assert [request.model for request in provider.requests] == expected
     assert service.generation_state("project").item_revision == 2
     assert coordinator._task is None and coordinator._timer is None
     await runner.aclose()
     await asyncio.sleep(0.05)
-    assert [request.model for request in provider.requests] == ["generation", "overview"]
+    assert [request.model for request in provider.requests] == expected
     await coordinator.aclose()
 
 

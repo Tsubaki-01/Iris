@@ -11,8 +11,6 @@ import pytest
 
 from iris.exceptions import IrisMemoryError
 from iris.memory import (
-    MemoryEvent,
-    MemoryEventType,
     MemoryItem,
     MemoryItemKind,
     MemoryItemPatch,
@@ -43,12 +41,10 @@ def test_concurrent_disjoint_item_patches_preserve_both_changes(
     def pause_after_read(
         connection: sqlite3.Connection,
         item_id: str,
-        item_namespace: str,
-        *,
-        include_deleted: bool,
+        item_namespace: list[str],
     ) -> MemoryItem | None:
         """固定首次读改写与另一次字段更新的重叠顺序。"""
-        result = fetch_item(connection, item_id, item_namespace, include_deleted=include_deleted)
+        result = fetch_item(connection, item_id, item_namespace)
         first_read.set()
         assert release_first.wait(timeout=5)
         return result
@@ -60,9 +56,6 @@ def test_concurrent_disjoint_item_patches_preserve_both_changes(
             item.id,
             namespace,
             MemoryItemPatch(text="更新后的内容"),
-            event=MemoryEvent(
-                namespace=namespace, event_type=MemoryEventType.UPDATE, item_id=item.id
-            ),
         )
         assert first_read.wait(timeout=5)
         second = executor.submit(
@@ -70,9 +63,6 @@ def test_concurrent_disjoint_item_patches_preserve_both_changes(
             item.id,
             namespace,
             MemoryItemPatch(kind=MemoryItemKind.FACT),
-            event=MemoryEvent(
-                namespace=namespace, event_type=MemoryEventType.UPDATE, item_id=item.id
-            ),
         )
         try:
             second.result(timeout=0.25)
@@ -87,7 +77,7 @@ def test_concurrent_disjoint_item_patches_preserve_both_changes(
     assert updated is not None
     assert updated.text == "更新后的内容"
     assert updated.kind == MemoryItemKind.FACT
-    assert len(second_store.list_events(namespace, item_id=item.id)) == 3
+    assert second_store.read_namespace_state(namespace).item_revision == 3
 
 
 @pytest.mark.parametrize("second_operation", ["update", "delete"])
@@ -96,11 +86,11 @@ def test_concurrent_soft_delete_preserves_serialized_facts(
     monkeypatch: pytest.MonkeyPatch,
     second_operation: str,
 ) -> None:
-    """删除与其它写入串行，正文/索引一致且实际删除事件只记录一次。"""
+    """删除与其它写入串行，正文/索引一致且删除只推进一次版本。"""
     first_store = SQLiteMemoryStore(tmp_path / "memory.db")
     second_store = SQLiteMemoryStore(first_store.path)
     item = MemoryItem(text="beforetoken")
-    first_store.add_item(item, event=MemoryEvent(event_type=MemoryEventType.ADD, item_id=item.id))
+    first_store.add_item(item)
     first_read = Event()
     release_first = Event()
     fetch_item = first_store._fetch_item
@@ -108,11 +98,9 @@ def test_concurrent_soft_delete_preserves_serialized_facts(
     def pause_after_read(
         connection: sqlite3.Connection,
         item_id: str,
-        namespace: str,
-        *,
-        include_deleted: bool,
+        namespace: list[str],
     ) -> MemoryItem | None:
-        current = fetch_item(connection, item_id, namespace, include_deleted=include_deleted)
+        current = fetch_item(connection, item_id, namespace)
         first_read.set()
         assert release_first.wait(timeout=5)
         return current
@@ -123,7 +111,6 @@ def test_concurrent_soft_delete_preserves_serialized_facts(
             first_store.delete_item,
             item.id,
             "project",
-            event=MemoryEvent(event_type=MemoryEventType.DELETE, item_id=item.id),
         )
         assert first_read.wait(timeout=5)
         if second_operation == "update":
@@ -132,14 +119,12 @@ def test_concurrent_soft_delete_preserves_serialized_facts(
                 item.id,
                 "project",
                 MemoryItemPatch(text="aftertoken"),
-                event=MemoryEvent(event_type=MemoryEventType.UPDATE, item_id=item.id),
             )
         else:
             second = executor.submit(
                 second_store.delete_item,
                 item.id,
                 "project",
-                event=MemoryEvent(event_type=MemoryEventType.DELETE, item_id=item.id),
             )
         try:
             second.result(timeout=0.25)
@@ -156,8 +141,7 @@ def test_concurrent_soft_delete_preserves_serialized_facts(
 
     deleted = second_store.list_items(["project"], include_deleted=True)[0]
     assert deleted.status == MemoryItemStatus.DELETED
-    events = second_store.list_events("project", item_id=item.id)
-    assert sum(event.event_type == MemoryEventType.DELETE for event in events) == 1
+    assert second_store.read_namespace_state("project").item_revision == 2
     if second_operation == "delete":
         assert second_result is False
     else:
@@ -208,9 +192,6 @@ def test_rebuild_fts_tracks_additions_updates_and_deletions(tmp_path: Path) -> N
         updated.id,
         namespace,
         MemoryItemPatch(text="shared updated preference"),
-        event=MemoryEvent(
-            namespace=namespace, event_type=MemoryEventType.UPDATE, item_id=updated.id
-        ),
     )
     writer_service.forget(deleted.id, namespace, reason="撤销偏好")
     writer_store.rebuild_index()
@@ -259,7 +240,6 @@ def test_search_query_owns_result_limit(tmp_path: Path) -> None:
     for number in range(3):
         store.add_item(
             MemoryItem(text=f"preference {number}"),
-            event=MemoryEvent(event_type=MemoryEventType.ADD),
         )
 
     assert len(store.search(MemorySearchQuery(query="preference", limit=1), ["project"]).items) == 1
@@ -267,35 +247,24 @@ def test_search_query_owns_result_limit(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("operation", ["add", "update", "delete"])
-@pytest.mark.parametrize("failure_stage", ["fts", "event"])
 def test_item_mutation_failure_rolls_back_fts_revision_and_facts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
-    failure_stage: str,
 ) -> None:
-    """索引或事件写入中途失败时，条目、版本、证据与事件一起回滚。"""
+    """索引写入中途失败时，条目、版本、证据一起回滚。"""
     store = SQLiteMemoryStore(tmp_path / "atomic.db")
     service = MemoryService(store)
     item = service.remember(MemoryWriteInput(text="beforetoken", reason="seed"))
     before_items = store.list_items(["project"], include_deleted=True)
     before_state = store.read_namespace_state("project")
-    before_events = store.list_events("project")
     refresh_fts = store._refresh_fts_row
-    insert_event = store._insert_event
 
     def fail_after_fts(connection: sqlite3.Connection, current: MemoryItem) -> None:
         refresh_fts(connection, current)
         raise sqlite3.OperationalError("injected FTS write failure")
 
-    def fail_after_event(connection: sqlite3.Connection, event: MemoryEvent) -> None:
-        insert_event(connection, event)
-        raise sqlite3.OperationalError("injected event write failure")
-
-    if failure_stage == "fts":
-        monkeypatch.setattr(store, "_refresh_fts_row", fail_after_fts)
-    else:
-        monkeypatch.setattr(store, "_insert_event", fail_after_event)
+    monkeypatch.setattr(store, "_refresh_fts_row", fail_after_fts)
 
     with pytest.raises(IrisMemoryError, match="失败"):
         if operation == "add":
@@ -307,7 +276,6 @@ def test_item_mutation_failure_rolls_back_fts_revision_and_facts(
 
     assert store.list_items(["project"], include_deleted=True) == before_items
     assert store.read_namespace_state("project") == before_state
-    assert store.list_events("project") == before_events
     assert [
         result.item_id
         for result in store.search(MemorySearchQuery(query="beforetoken"), ["project"]).items

@@ -132,7 +132,7 @@ async def test_memory_waits_for_ten_runs_and_projects_waiting_state(
             await asyncio.sleep(1.2)
             assert 1 <= probes <= 2
             assert coordinator.snapshot().resources[0].state == "waiting_for_materials"
-            assert memory.list_generation_results("project").items == ()
+            assert memory.generation_state("project").latest_results == ()
             assert generated.requests == []
             assert all(
                 fact.resource.cycle_id is None
@@ -273,19 +273,13 @@ async def test_evolution_has_its_own_ten_run_gate(tmp_path: Path) -> None:
             )
         )
         assert generated.requests == []
-        assert service.list_publications().items == ()
+        assert len(service.store.read_learning_readiness().sources) == 9
         assert coordinator.snapshot().resources[0].pending_new_runs == 9
         coordinator._foreground_enter()
         await _runs(runner, 1)
         coordinator._foreground_exit()
-        await _until(
-            lambda: (
-                bool(service.list_publications().items)
-                and service.list_publications().items[-1].settled
-            )
-        )
+        await _until(lambda: not service.store.read_learning_readiness().sources)
         assert len(generated.requests) == 1
-        assert service.store.read_learning_readiness().sources == ()
     finally:
         await runner.aclose()
         await coordinator.aclose()
@@ -459,10 +453,10 @@ def _batch_project(
 
 
 @pytest.mark.asyncio
-async def test_batch_restart_revision_retention_and_next_batch_are_independent(
+async def test_batch_restart_revision_and_next_batch_are_independent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """X1/X2：十 Run 分预算续处理，Q/B 结算，十一条裁剪后余料与新批各自推进。"""
+    """十个 Run 分预算续处理，重启后修订请求、剩余材料与新批次各自推进。"""
     provider = _BatchEvolutionProvider()
     service, runner, coordinator, _ = _batch_project(tmp_path, provider)
     first_done = asyncio.Event()
@@ -480,38 +474,40 @@ async def test_batch_restart_revision_retention_and_next_batch_are_independent(
         await _runs(runner, 10)
         coordinator._foreground_exit()
         await asyncio.wait_for(first_done.wait(), 5)
-        (first,) = service.list_publications().items
-        assert first.proposed_revision_id is not None
-        assert len(service.store.read_learning_readiness().sources) == 10
-        assert all(item.admitted for item in service.store.read_learning_readiness().sources)
+        pending = service.store.read_learning_readiness().sources
+        assert len(pending) == 10 and all(item.admitted for item in pending)
+        (issue,) = service.store.read_pending_revisions(
+            allowed_sources=frozenset(
+                (item.source.lifecycle_source_id, item.source.run_id) for item in pending
+            ),
+            allowed_sessions=frozenset(),
+            allowed_targets=frozenset({("prompt", "compaction")}),
+        )
     finally:
         await runner.aclose()
         await coordinator.aclose()
 
     service, runner, coordinator, _ = _batch_project(tmp_path, provider)
-    eleventh_done = asyncio.Event()
+    first_run_done = asyncio.Event()
     maintain_reopened = service.maintain_cycle
 
-    async def stop_at_eleven(*, scope: EvolutionMaintenanceScope) -> EvolutionResult:
+    async def stop_after_first_run(*, scope: EvolutionMaintenanceScope) -> EvolutionResult:
         result = await maintain_reopened(scope=scope)
-        if len(service.list_publications().items) == 11:
+        if result.stage == "experience" and len(provider.learned_refs) == 2:
             coordinator.idle_seconds = 3600
-            eleventh_done.set()
+            first_run_done.set()
         return result
 
-    monkeypatch.setattr(service, "maintain_cycle", stop_at_eleven)
+    monkeypatch.setattr(service, "maintain_cycle", stop_after_first_run)
     try:
         await runner.aprepare()
-        await asyncio.wait_for(eleventh_done.wait(), 10)
-        archived = service.get_publication(first.publication_id)
-        assert archived.detail_status == "expired" and archived.detail is None
-        assert archived.summary.proposed_revision_id == first.proposed_revision_id
-        assert service.store.revision_result(first.proposed_revision_id).status == "updated"
+        await asyncio.wait_for(first_run_done.wait(), 10)
+        assert service.store.revision_result(issue.id).status == "updated"
         assert (service.prompt_source.root / "compaction.j2").read_text(encoding="utf-8") == (
             "保留明确的项目工具约定。"
         )
         remainder = service.store.read_learning_readiness().sources
-        assert 0 < len(remainder) < 10 and all(item.admitted for item in remainder)
+        assert len(remainder) == 9 and all(item.admitted for item in remainder)
         coordinator._foreground_enter()
         fresh = await runner.start(AgentRunRequest(input="下一批的新经历"))
         coordinator.idle_seconds = 0
@@ -522,10 +518,6 @@ async def test_batch_restart_revision_retention_and_next_batch_are_independent(
         assert coordinator.snapshot().resources[0].pending_new_runs == 1
         assert len(provider.learned_refs) == len(set(provider.learned_refs)) == 20
         assert len(provider.requests) == 21
-        assert (
-            sum(item.detail_status == "available" for item in service.list_publications().items)
-            == 10
-        )
     finally:
         await runner.aclose()
         await coordinator.aclose()

@@ -13,10 +13,8 @@ from iris.memory import (
     MEMORY_TOOL_CLASSES,
     FileMemoryMirror,
     MemoryAccessPolicy,
-    MemoryActor,
     MemoryArtifactRef,
     MemoryConfig,
-    MemoryEvidenceRef,
     MemoryFetchTool,
     MemoryFetchToolInput,
     MemoryItemPatch,
@@ -276,10 +274,7 @@ async def test_write_tools_crud_uses_same_service_and_reports_actual_delete(tmp_
     assert stored is not None
     assert stored.source_type is MemorySourceType.TOOL_EVENT
     assert json.loads(stored.source_id) == ["host", "run", "remember"]
-    remembered_event = service.list_events("private")[0]
-    assert remembered_event.actor is MemoryActor.AGENT
-    assert remembered_event.source_id == stored.source_id
-    assert stored.evidence == (MemoryEvidenceRef(kind="event", source_id=remembered_event.id),)
+    assert stored.evidence == ()
     found = await executor.execute_one(
         ToolUseBlock(id="get", name="memory_fetch", input={"item_id": item["id"]}),
         context,
@@ -300,15 +295,9 @@ async def test_write_tools_crud_uses_same_service_and_reports_actual_delete(tmp_
     assert not updated.is_error
     assert json.loads(updated.content[0].text)["item"]["id"] == item["id"]
     updated_item = service.get_item(item["id"], ["private"])
-    updated_event = service.list_events("private", item_id=item["id"])[0]
     assert updated_item is not None
-    assert updated_event.source_id == updated_item.source_id
     assert json.loads(updated_item.source_id) == ["host", "run", "update"]
-    assert updated_event.actor is MemoryActor.AGENT
-    assert updated_item.evidence == (MemoryEvidenceRef(kind="event", source_id=updated_event.id),)
-    assert updated_event.before["evidence"] == [
-        ref.model_dump(mode="json") for ref in stored.evidence
-    ]
+    assert updated_item.reason == "user correction"
     search = await executor.execute_one(
         ToolUseBlock(id="search", name="memory_search", input={"query": "oranges"}),
         context,
@@ -327,12 +316,6 @@ async def test_write_tools_crud_uses_same_service_and_reports_actual_delete(tmp_
         )
         assert not forgotten.is_error
         assert json.loads(forgotten.content[0].text) == {"deleted": expected}
-        if expected:
-            assert json.loads(service.list_events("private", item_id=item["id"])[0].source_id) == [
-                "host",
-                "run",
-                "forget",
-            ]
     assert service.get_item(item["id"], ["private"]) is None
 
 
@@ -461,7 +444,6 @@ async def test_update_rejects_null_metadata_without_corrupting_saved_item(tmp_pa
     assert service.get_item(item.id, ["project"]) == item
     assert result.is_error
     assert result.error is not None and result.error.code == "VALIDATION_ERROR"
-    assert len(service.list_events("project", item_id=item.id)) == 1
 
 
 @pytest.mark.asyncio
@@ -497,4 +479,3 @@ async def test_metadata_update_preserves_omitted_text_and_current_evidence(
     assert updated.text == item.text
     assert updated.evidence == item.evidence
     assert json.loads(updated.source_id) == ["host", "run", "update-metadata"]
-    assert service.list_events("project", item_id=item.id)[0].source_id == updated.source_id

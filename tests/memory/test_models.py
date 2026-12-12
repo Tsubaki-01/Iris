@@ -5,7 +5,6 @@ from pydantic import ValidationError
 
 from iris.memory.models import (
     MemoryEpisode,
-    MemoryEvent,
     MemoryItem,
     MemoryItemPatch,
     MemoryObservation,
@@ -22,7 +21,6 @@ from iris.memory.models import (
     [
         (MemoryItem, {"text": "item"}),
         (MemoryEpisode, {"records": [{"role": "user", "text": "材料"}]}),
-        (MemoryEvent, {"event_type": "add"}),
         (
             MemoryObservation,
             {

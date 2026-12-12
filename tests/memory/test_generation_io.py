@@ -19,17 +19,18 @@ import iris.memory.generation as memory_generation
 import iris.memory.service as memory_service
 from iris.memory import (
     FileMemoryMirror,
-    MemoryIOExecutionMode,
     MemoryItemPatch,
     MemoryObserveInput,
     MemoryService,
     MemoryWriteInput,
     SQLiteMemoryStore,
-    _prompts,
+    prompts,
 )
 from iris.message import LLMRequest, LLMResponse, TextBlock
 from iris.observability.service import Observability
 from iris.prompts import PromptSource
+
+from .test_search import _flush_observation
 
 
 class _Provider:
@@ -54,11 +55,17 @@ class _Provider:
                         "action": "update",
                         "target_id": item["id"],
                         "text": "updated fact",
-                        "evidence": item["evidence"],
+                        "evidence": source["observations"][0]["evidence"],
                         "reason": "整理既有事实",
                     }
                 ],
-                "resolutions": [],
+                "resolutions": [
+                    {
+                        "observation_id": source["observations"][0]["id"],
+                        "target_id": item["id"],
+                        "reason": "归入事实",
+                    }
+                ],
             }
         else:
             content = {"core_facts": "fact", "knowledge_scope": "facts"}
@@ -75,7 +82,7 @@ class _Provider:
 def _service(
     tmp_path: Path, *, observability: Observability | None = None
 ) -> tuple[MemoryService, _Provider]:
-    """使用真实 SQLite 与 THREAD 路径验证提交和落账。"""
+    """使用真实 SQLite 与后台线程验证提交和落账。"""
     provider = _Provider()
     service = MemoryService(
         SQLiteMemoryStore(tmp_path / "memory.db"),
@@ -85,14 +92,19 @@ def _service(
         overview_provider=provider,
         overview_model="test",
         prompt_source=PromptSource.initialize(tmp_path),
-        io_execution_mode=MemoryIOExecutionMode.THREAD,
         observability=observability,
     )
     return service, provider
 
 
+def _prepare_dream(service: MemoryService) -> None:
+    """使观察与待更新知识共享检索词，进入同一比较快照。"""
+    episode = service.observe(MemoryObserveInput(text="updated fact"))
+    _flush_observation(service.store, episode, text="updated fact")
+
+
 def _stage_results(service: MemoryService, stage: str) -> list[dict[str, Any]]:
-    """读取全部阶段尝试，以免最近一条状态掩盖重复成本。"""
+    """读取当前阶段的最后一次结果。"""
     with sqlite3.connect(service.store.path) as connection:
         return [
             json.loads(row[0])
@@ -111,6 +123,8 @@ async def test_slow_generation_processing_leaves_loop_and_foreground_reads_avail
     """扣住同步生成计算，前台仍能读库并取消等待，迟到结果不消费材料。"""
     service, provider = _service(tmp_path)
     item = service.remember(MemoryWriteInput(text="original fact", reason="seed"))
+    if stage == "dream":
+        _prepare_dream(service)
     service.observe(MemoryObserveInput(text="new source"))
     loop = asyncio.get_running_loop()
     loop_thread = threading.get_ident()
@@ -126,8 +140,8 @@ async def test_slow_generation_processing_leaves_loop_and_foreground_reads_avail
 
     monkeypatch.setattr(provider, "complete", complete)
     if boundary == "template":
-        target, attribute = _prompts, "render_memory_prompt"
-        original = _prompts.render_memory_prompt
+        target, attribute = prompts, "render_memory_prompt"
+        original = prompts.render_memory_prompt
     elif boundary == "prepare":
         target, attribute = provider, "estimate_input_tokens"
         original = provider.estimate_input_tokens
@@ -167,7 +181,8 @@ async def test_slow_generation_processing_leaves_loop_and_foreground_reads_avail
         await service.wait_pending_io()
     assert provider.calls == (1 if boundary == "parse" else 0)
     state = service.generation_state("project")
-    assert state.pending_episodes == state.pending_changes == 1
+    assert state.pending_episodes == 1
+    assert state.pending_observations == int(stage == "dream")
     assert service.get_item(item.id, ["project"]) == item
     assert _stage_results(service, stage)[0]["status"] == "cancelled"
 
@@ -192,6 +207,7 @@ async def test_cancelled_short_commit_finishes_and_records_model_cost_once(
         operation = partial(service.flush, "project")
     elif stage == "dream":
         service.remember(MemoryWriteInput(text="original fact", reason="seed"))
+        _prepare_dream(service)
         target, method = service.store, "commit_dream"
         operation = partial(service.dream, "project")
     else:
@@ -244,7 +260,7 @@ async def test_cancelled_short_commit_finishes_and_records_model_cost_once(
     if stage == "flush":
         assert state.pending_episodes == 0
     elif stage == "dream":
-        assert state.pending_changes == 0
+        assert state.pending_observations == 0
         assert service.list_items(["project"])[0].text == "updated fact"
     else:
         assert service.load_overviews(["project"])[0].source_revision == state.item_revision
@@ -258,6 +274,7 @@ async def test_cancellation_after_dream_commit_does_not_relabel_completed_work(
     """权威事务已完成，后续状态读取或投影等待的取消不能重记模型费用。"""
     service, provider = _service(tmp_path)
     service.remember(MemoryWriteInput(text="original fact", reason="seed"))
+    _prepare_dream(service)
     started, release = threading.Event(), threading.Event()
     target, method = (
         (service.store, "generation_state")
@@ -286,7 +303,7 @@ async def test_cancellation_after_dream_commit_does_not_relabel_completed_work(
     assert len(results) == provider.calls == 1
     assert results[0]["status"] == "completed"
     assert results[0]["usage"]["total_tokens"] == 15
-    assert service.generation_state("project").pending_changes == 0
+    assert service.generation_state("project").pending_observations == 0
     assert service.list_items(["project"])[0].text == "updated fact"
 
 
@@ -297,6 +314,7 @@ async def test_cancelled_conflicting_commit_records_one_conflict_without_consumi
     """短提交取消后仍以真实 CAS 结果落账，不把冲突或成本再写一遍。"""
     service, provider = _service(tmp_path)
     item = service.remember(MemoryWriteInput(text="original fact", reason="seed"))
+    _prepare_dream(service)
     started, release = threading.Event(), threading.Event()
     original = service.store.commit_dream
 
@@ -325,7 +343,7 @@ async def test_cancelled_conflicting_commit_records_one_conflict_without_consumi
     assert len(results) == provider.calls == 1
     assert results[0]["status"] == "conflict"
     assert results[0]["usage"]["total_tokens"] == 15
-    assert service.generation_state("project").pending_changes == 2
+    assert service.generation_state("project").pending_observations == 1
     assert service.get_item(item.id, ["project"]).text == "foreground fact"
 
 
@@ -337,6 +355,8 @@ async def test_model_cancellation_before_commit_keeps_original_knowledge(
     """provider 吞取消并返回响应也不得启动提交，已知 usage 仍只记录一次。"""
     service, _ = _service(tmp_path)
     item = service.remember(MemoryWriteInput(text="original fact", reason="seed"))
+    if stage == "dream":
+        _prepare_dream(service)
     started = asyncio.Event()
 
     class LateProvider(_Provider):
@@ -361,7 +381,7 @@ async def test_model_cancellation_before_commit_keeps_original_knowledge(
     assert len(results) == provider.calls == 1
     assert results[0]["status"] == "cancelled"
     assert results[0]["usage"]["total_tokens"] == 15
-    assert service.generation_state("project").pending_changes == 1
+    assert service.generation_state("project").pending_observations == int(stage == "dream")
     assert service.get_item(item.id, ["project"]) == item
     assert service.load_overviews(["project"])[0].source_revision is None
 
@@ -370,7 +390,6 @@ async def test_model_cancellation_before_commit_keeps_original_knowledge(
 async def test_cancelled_waiter_does_not_orphan_database_job(tmp_path: Path) -> None:
     service = MemoryService(
         SQLiteMemoryStore(tmp_path / "memory.db"),
-        io_execution_mode=MemoryIOExecutionMode.THREAD,
     )
     started = threading.Event()
     release = threading.Event()

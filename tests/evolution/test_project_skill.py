@@ -36,8 +36,7 @@ from iris.tools import ToolExecutionContext
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from iris.evolution.history import PublicationRecord
-    from iris.evolution.models import EvolutionResult
+    from iris.evolution.models import EvolutionMaterial, EvolutionResult, RevisionItem
 
 
 class Provider:
@@ -382,9 +381,10 @@ async def test_experience_cancelled_after_commit_keeps_committed_result_event(
         baseline: str | None,
         content: str | None,
         result: EvolutionResult,
-        publication: PublicationRecord,
+        selected: tuple[EvolutionMaterial, ...],
+        issue: RevisionItem | None,
     ) -> EvolutionResult:
-        stored = original(baseline, content, result, publication)
+        stored = original(baseline, content, result, selected, issue)
         committed.append(stored)
         entered.set()
         release.wait()

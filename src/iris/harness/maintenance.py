@@ -27,7 +27,7 @@ from ..evolution.models import (
     RevisionRequest,
 )
 from ..evolution.service import EvolutionService
-from ..exceptions import IrisConfigError, IrisEvolutionError, IrisRunStateError
+from ..exceptions import IrisConfigError, IrisRunStateError
 from ..lifecycle import LifecycleStore, RunPhase
 from ..memory import MemoryService
 from ..memory.generation_models import (
@@ -647,7 +647,7 @@ class MaintenanceCoordinator:
     async def _prepare_memory_scope(
         self, resource: _MemoryResource
     ) -> MemoryMaintenanceScope | None:
-        """短原文探测不走 SOURCE_CTE；只有其他候选或版本变化才准备下游资格。"""
+        """原文按 Run 准入，待整理观察单独检查来源资格。"""
         service = resource.binding.service
         namespace = resource.binding.namespace
         manual = resource.request is not None
@@ -661,19 +661,16 @@ class MaintenanceCoordinator:
             )
             allowed, episodes, count = self._learning_scope(readiness.sources)
         resource.pending_new_runs = count
-        retryable = await service.ahas_retryable_derived(namespace)
         check_derived = (
             manual
             or readiness.has_pending_derived
-            or retryable
             or resource.checked_item_revision != readiness.item_revision
             or (
                 service.mirror is not None
                 and readiness.projection_revision != readiness.item_revision
             )
         )
-        sources: tuple[MemorySource, ...] = ()
-        if check_derived:
+        if readiness.has_pending_derived:
             sources = await service.alist_pending_sources(namespace)
             allowed = allowed | frozenset(
                 (source.lifecycle_source_id, source.run_id)
@@ -688,16 +685,11 @@ class MaintenanceCoordinator:
             check=partial(self._eligible, resource),
         )
         runnable = manual or bool(episodes) or readiness.has_unsourced
-        if retryable:
-            runnable = runnable or await service.ahas_retryable_derived(
-                namespace, allowed_sources=scope.allowed_sources
-            )
         if check_derived:
             state = await service.ageneration_state(namespace, scope=scope)
             resource.checked_item_revision = state.item_revision
             runnable = runnable or bool(
                 state.pending_observations
-                or state.pending_changes
                 or (
                     service.mirror is not None
                     and (
@@ -712,10 +704,7 @@ class MaintenanceCoordinator:
             return scope
         self._wait_for_learning(
             resource,
-            has_backlog=bool(readiness.sources)
-            or readiness.has_pending_derived
-            or retryable
-            or bool(sources),
+            has_backlog=bool(readiness.sources) or readiness.has_pending_derived,
         )
         return None
 
@@ -754,8 +743,7 @@ class MaintenanceCoordinator:
             resource.probe_only = False
             resource.ready_at = self._loop.time() + self.idle_seconds
         else:
-            retryable = await service.ahas_retryable_derived(resource.binding.namespace)
-            self._wait_for_learning(resource, has_backlog=bool(readiness.sources) or retryable)
+            self._wait_for_learning(resource, has_backlog=bool(readiness.sources))
 
     def _try_acquire_cycle_lock(
         self, resource: _MemoryResource | _EvolutionResource
@@ -838,7 +826,7 @@ class MaintenanceCoordinator:
     async def _prepare_project_scope(
         self, project: _EvolutionResource
     ) -> EvolutionMaintenanceScope | None:
-        """恢复与 B 先决定本轮工作；只有进入 A 时才进行新原文准入。"""
+        """优先处理合格修订请求，进入经验阶段时再准入新原文。"""
         service = project.binding.service
         for item_id in tuple(project.revision_requests):
             settled = await service.run_async_io(partial(service.store.revision_result, item_id))
@@ -881,16 +869,15 @@ class MaintenanceCoordinator:
             experience_only=project.request is not None,
             requested_revision_id=requested_id,
         )
-        recovery = await service.ahas_pending_recovery()
         revision = not scope.experience_only and await service.ahas_pending_revisions(scope=scope)
-        if not recovery and not revision and (manual or count >= self.min_pending_runs):
+        if not revision and (manual or count >= self.min_pending_runs):
             readiness = await service.aadmit_learning_sources(
                 allowed_sources=raw_allowed, threshold=1 if manual else self.min_pending_runs
             )
             _, experiences, count = self._learning_scope(readiness.sources)
             project.pending_new_runs = count
             scope = replace(scope, experience_sources=experiences)
-        if recovery or revision or experiences or project.request is not None:
+        if revision or experiences or project.request is not None:
             project.waiting_for_materials = False
             project.probe_only = False
             return scope
@@ -980,18 +967,13 @@ class MaintenanceCoordinator:
             self._fail_revisions(project, error)
             logger.error("项目经验维护失败", exc_info=error)
         elif (result := task.result()) is not None:
-            project.last_result_ref = result.publication_id or result.revision_id
+            project.last_result_ref = result.revision_id
             if result.stage == "experience" and project.request is not None:
                 project.request.set_result(result)
                 project.request = None
                 project.request_id = None
             if result.revision_id in project.revision_requests:
                 project.revision_requests.pop(result.revision_id).future.set_result(result)
-            if result.error_code == "publication_unconfirmed":
-                blocked = IrisEvolutionError(result.reason, publication_id=result.publication_id)
-                self._fail_request(project, blocked)
-                self._fail_revisions(project, blocked)
-                project.dirty = False
         if project.request is not None or any(
             self._session_eligible(waiter.session) for waiter in project.revision_requests.values()
         ):

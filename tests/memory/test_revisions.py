@@ -11,8 +11,6 @@ import pytest
 from iris.exceptions import IrisMemoryError
 from iris.memory import (
     FileMemoryMirror,
-    MemoryEvent,
-    MemoryEventType,
     MemoryItem,
     MemoryItemPatch,
     MemoryItemStatus,
@@ -40,7 +38,6 @@ def test_namespace_revision_tracks_effective_knowledge_changes_only(tmp_path: Pa
     assert service.update(item.id, "project", MemoryItemPatch(), reason="empty") == item
     assert service.update(item.id, "project", MemoryItemPatch(text="first"), reason="same") == item
     assert store.read_namespace_state("project").item_revision == 1
-    assert len(service.list_events("project", item_id=item.id)) == 1
 
     service.update(item.id, "project", MemoryItemPatch(text="second"), reason="change")
     assert store.read_namespace_snapshot("project").state.item_revision == 2
@@ -63,7 +60,7 @@ def test_namespace_snapshot_and_search_include_only_active_formal_items(tmp_path
         MemoryItem(text="deleted marker", status=MemoryItemStatus.DELETED),
         MemoryItem(text="superseded marker", status=MemoryItemStatus.SUPERSEDED),
     ):
-        store.add_item(item, event=MemoryEvent(event_type=MemoryEventType.ADD, item_id=item.id))
+        store.add_item(item)
     snapshot = store.read_namespace_snapshot("project")
     assert [item.id for item in snapshot.items] == [active.id]
     assert snapshot.state.item_revision == 3
@@ -125,12 +122,10 @@ def test_late_publisher_reads_latest_snapshot_inside_lock(
     resume = Event()
     rebuild = first_mirror.rebuild_from_store
 
-    def delayed_rebuild(
-        store: SQLiteMemoryStore, namespace: str, *, generation_result_id: str | None = None
-    ) -> None:
+    def delayed_rebuild(store: SQLiteMemoryStore, namespace: str) -> None:
         entered.set()
         assert resume.wait(timeout=5)
-        rebuild(store, namespace, generation_result_id=generation_result_id)
+        rebuild(store, namespace)
 
     monkeypatch.setattr(first_mirror, "rebuild_from_store", delayed_rebuild)
     with ThreadPoolExecutor(max_workers=1) as executor:

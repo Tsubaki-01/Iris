@@ -242,15 +242,28 @@ async def test_readiness_reports_derived_hint_and_async_admission(tmp_path: Path
     memory = MemoryService(store)
     memory.remember(MemoryWriteInput(text="显式事实", reason="用户要求"))
     ready = await memory.aread_learning_readiness("project")
-    assert ready.item_revision == 1 and ready.has_pending_derived
+    assert ready.item_revision == 1 and not ready.has_pending_derived
     admitted = await memory.aadmit_learning_sources(
         "project", allowed_sources=frozenset({("host", "run")}), threshold=1
     )
     assert admitted.sources[0].admitted and admitted.item_revision == 1
-    assert admitted.has_pending_derived
-    snapshot = store.read_dream_snapshot("project")
-    assert store.block_dream(snapshot, reason="预算不足", budget=1, dependency_item_ids=())
-    assert not (await memory.aread_learning_readiness("project")).has_pending_derived
+    _, episode = capture(store, "next")
+    _flush(store, episode)
+    assert (await memory.aread_learning_readiness("project")).has_pending_derived
+
+
+def test_scoped_learning_accepts_unicode_run_ids(tmp_path: Path) -> None:
+    """中文来源在选材、计数、提炼和整理阶段使用相同的来源标识。"""
+    store = SQLiteMemoryStore(tmp_path / "memory.db")
+    _, episode = capture(store, "中文来源")
+    allowed = frozenset({("host", "中文来源")})
+    assert store.generation_state("project", episode_sources=allowed).pending_episodes == 1
+    assert store.list_pending_episodes("project", allowed_sources=allowed)[0].episode == episode
+    observation = _flush(store, episode)
+    assert store.generation_state("project", allowed_sources=allowed).pending_observations == 1
+    assert store.read_dream_snapshot("project", allowed_sources=allowed).observations == (
+        observation,
+    )
 
 
 def test_failed_admission_rolls_back_all_sources(tmp_path: Path) -> None:

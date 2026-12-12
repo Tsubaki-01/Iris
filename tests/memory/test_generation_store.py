@@ -16,8 +16,6 @@ from iris.memory.generation_models import (
 )
 from iris.memory.models import (
     MemoryEpisode,
-    MemoryEvent,
-    MemoryEventType,
     MemoryEvidenceRef,
     MemoryItem,
     MemoryItemPatch,
@@ -31,7 +29,7 @@ from iris.memory.sqlite import SQLiteMemoryStore
 
 def _episode(store: SQLiteMemoryStore) -> MemoryEpisode:
     episode = MemoryEpisode(records=(MemoryRecord(id="message-1", role="user", text="使用 uv"),))
-    return store.add_episode(episode, event=MemoryEvent(event_type=MemoryEventType.OBSERVE))
+    return store.add_episode(episode)
 
 
 def _flush(store: SQLiteMemoryStore, episode: MemoryEpisode) -> MemoryObservation:
@@ -84,17 +82,29 @@ def test_dream_commit_is_atomic_and_fenced(tmp_path: Path) -> None:
 
 def test_explicit_text_update_replaces_current_support(tmp_path: Path) -> None:
     store = SQLiteMemoryStore(tmp_path / "memory.db")
-    event = MemoryEvent(event_type=MemoryEventType.ADD, source_id="call-before")
-    item = store.add_item(MemoryItem(text="使用 Poetry"), event=event)
-    correction = MemoryEvent(event_type=MemoryEventType.UPDATE, source_id="call-after")
-    updated = store.update_item(
-        item.id, "project", MemoryItemPatch(text="使用 uv"), event=correction
-    )
-    assert updated.evidence == (MemoryEvidenceRef(kind="event", source_id=correction.id),)
-    assert store.list_events("project", item_id=item.id)[0].before["text"] == "使用 Poetry"
-    snapshot = store.read_dream_snapshot("project")
-    assert len(snapshot.changes) == 2
-    assert snapshot.items[0].text == "使用 uv"
+    episode = _episode(store)
+    evidence = MemoryEvidenceRef(kind="episode", source_id=episode.id, record_id="message-1", end=5)
+    item = store.add_item(MemoryItem(text="使用 Poetry", evidence=(evidence,)))
+    updated = store.update_item(item.id, "project", MemoryItemPatch(text="使用 uv"))
+    assert updated.evidence == ()
+    assert store.get_item(item.id, ["project"]) == updated
+    assert not store.read_learning_readiness("project").has_pending_derived
+
+
+def test_latest_result_per_namespace_and_stage_survives_reopen(tmp_path: Path) -> None:
+    store = SQLiteMemoryStore(tmp_path / "memory.db")
+    failed = GenerationResult(namespace="project", stage="dream", status="failed")
+    done = GenerationResult(namespace="project", stage="dream", status="completed")
+    other = GenerationResult(namespace="other", stage="dream", status="failed")
+    flushed = GenerationResult(namespace="project", stage="flush", status="completed")
+    for result in (failed, other, done, flushed):
+        store.record_generation_result(result)
+    reopened = SQLiteMemoryStore(store.path)
+    assert {r.id for r in reopened.generation_state("project").latest_results} == {
+        done.id,
+        flushed.id,
+    }
+    assert reopened.generation_state("other").latest_results == (other,)
 
 
 def test_capture_watermark_and_terminal_seal_are_atomic(tmp_path: Path) -> None:
@@ -156,7 +166,9 @@ def test_dream_failure_rolls_back_previous_operations_and_inputs(tmp_path: Path)
                 action="add",
                 new_id="second",
                 text="无效来源",
-                evidence=(MemoryEvidenceRef(kind="event", source_id="missing"),),
+                evidence=(
+                    MemoryEvidenceRef(kind="episode", source_id="missing", record_id="m", end=1),
+                ),
                 reason="失败",
             ),
         ),
@@ -182,22 +194,18 @@ def test_explicit_correction_fences_dream_without_consuming_inputs(
 ) -> None:
     store = SQLiteMemoryStore(tmp_path / "memory.db")
     observation = _flush(store, _episode(store))
-    item = store.add_item(
-        MemoryItem(text="项目使用 Poetry"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
+    item = store.add_item(MemoryItem(text="项目使用 Poetry"))
     snapshot = store.read_dream_snapshot("project")
     if correction == "update":
         store.update_item(
             item.id,
             "project",
             MemoryItemPatch(text="项目改用 uv"),
-            event=MemoryEvent(event_type=MemoryEventType.UPDATE),
         )
     else:
         assert store.delete_item(
             item.id,
             "project",
-            event=MemoryEvent(event_type=MemoryEventType.DELETE),
         )
     plan = DreamPlan(
         resolutions=(ObservationResolution(observation_id=observation.id, reason="重复"),)
@@ -208,77 +216,23 @@ def test_explicit_correction_fences_dream_without_consuming_inputs(
         result=GenerationResult(namespace="project", stage="dream", status="completed"),
     )
     assert store.generation_state("project").pending_observations == 1
-    assert store.generation_state("project").pending_changes == 2
 
 
-def test_blocked_only_reopens_for_its_dependency_or_changed_budget(tmp_path: Path) -> None:
+def test_dream_snapshot_keeps_related_tombstone(tmp_path: Path) -> None:
     store = SQLiteMemoryStore(tmp_path / "memory.db")
-    _flush(store, _episode(store))
-    item = store.add_item(
-        MemoryItem(text="uv 约定"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
-    snapshot = store.read_dream_snapshot("project")
-    assert store.block_dream(
-        snapshot, reason="完整材料超限", budget=100, dependency_item_ids=[item.id]
-    )
-    store.add_item(MemoryItem(text="无关主题"), event=MemoryEvent(event_type=MemoryEventType.ADD))
-    assert store.generation_state("project").blocked_observations == 1
-    assert store.retry_blocked("project", budget=100) == 0
-    store.update_item(
-        item.id,
-        "project",
-        MemoryItemPatch(text="uv"),
-        event=MemoryEvent(event_type=MemoryEventType.UPDATE),
-    )
-    assert store.generation_state("project").blocked_observations == 0
-    assert store.generation_state("project").pending_observations == 1
-
-
-def test_dream_snapshot_keeps_related_tombstone_and_blocked_correction(tmp_path: Path) -> None:
-    store = SQLiteMemoryStore(tmp_path / "memory.db")
-    item = store.add_item(
-        MemoryItem(text="使用 uv"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
-    store.delete_item(
-        item.id, "project", event=MemoryEvent(event_type=MemoryEventType.DELETE, reason="用户忘记")
-    )
-    explicit = store.read_dream_snapshot("project")
-    assert store.block_dream(explicit, reason="超限", budget=1, dependency_item_ids=[item.id])
+    item = store.add_item(MemoryItem(text="使用 uv"))
+    store.delete_item(item.id, "project")
     _flush(store, _episode(store))
     snapshot = store.read_dream_snapshot("project")
-    assert snapshot.changes == ()
     assert [candidate.id for candidate in snapshot.items] == [item.id]
-    assert any(event.event_type == MemoryEventType.DELETE for event in snapshot.events)
-
-
-def test_explicit_change_snapshot_includes_related_existing_knowledge(tmp_path: Path) -> None:
-    store = SQLiteMemoryStore(tmp_path / "memory.db")
-    existing = store.add_item(
-        MemoryItem(text="project uv convention"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
-    first = store.read_dream_snapshot("project")
-    assert store.commit_dream(
-        first,
-        DreamPlan(),
-        result=GenerationResult(namespace="project", stage="dream", status="completed"),
-    )
-    added = store.add_item(
-        MemoryItem(text="project uv convention duplicate"),
-        event=MemoryEvent(event_type=MemoryEventType.ADD),
-    )
-    snapshot = store.read_dream_snapshot("project")
-    assert len(snapshot.changes) == 1
-    assert {item.id for item in snapshot.items} == {existing.id, added.id}
+    assert snapshot.items[0].status.value == "deleted"
 
 
 def test_dream_merge_keeps_identity_and_noop_does_not_advance_revision(tmp_path: Path) -> None:
     store = SQLiteMemoryStore(tmp_path / "memory.db")
-    first = store.add_item(
-        MemoryItem(text="uv convention"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
-    second = store.add_item(
-        MemoryItem(text="uv convention repeated"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
+    seed = _flush(store, _episode(store))
+    first = store.add_item(MemoryItem(text="uv convention"))
+    second = store.add_item(MemoryItem(text="uv convention repeated"))
     snapshot = store.read_dream_snapshot("project")
     assert store.commit_dream(
         snapshot,
@@ -289,10 +243,13 @@ def test_dream_merge_keeps_identity_and_noop_does_not_advance_revision(tmp_path:
                     target_id=first.id,
                     merge_ids=(second.id,),
                     text="项目使用 uv",
-                    evidence=first.evidence,
+                    evidence=seed.evidence,
                     reason="合并重复约定",
                 ),
-            )
+            ),
+            resolutions=(
+                ObservationResolution(observation_id=seed.id, item_id=first.id, reason="合并"),
+            ),
         ),
         result=GenerationResult(namespace="project", stage="dream", status="completed"),
     )
@@ -306,7 +263,6 @@ def test_dream_merge_keeps_identity_and_noop_does_not_advance_revision(tmp_path:
         ).superseded_by
         == first.id
     )
-    assert store.generation_state("project").pending_changes == 0
     assert store.read_namespace_state("project").item_revision == 3
     observation = _flush(store, _episode(store))
     unchanged = store.read_dream_snapshot("project")
@@ -328,7 +284,7 @@ def test_dream_merge_keeps_identity_and_noop_does_not_advance_revision(tmp_path:
 def _paired_observations(store: SQLiteMemoryStore) -> tuple[MemoryObservation, MemoryObservation]:
     """同一次提炼产生共享证据、之后可以分批整理的两条观察。"""
     episode = MemoryEpisode(records=(MemoryRecord(id="m", text="abcdef"),))
-    store.add_episode(episode, event=MemoryEvent(event_type=MemoryEventType.OBSERVE))
+    store.add_episode(episode)
     evidence = MemoryEvidenceRef(kind="episode", source_id=episode.id, record_id="m", end=6)
     first = MemoryObservation(text="old-label", reason="材料", evidence=(evidence,))
     second = MemoryObservation(text="unrelated-spelling", reason="同源观察", evidence=(evidence,))
@@ -368,11 +324,9 @@ def test_historical_source_relation_survives_replaced_support(tmp_path: Path) ->
         "stable",
         "project",
         MemoryItemPatch(text="corrected-name"),
-        event=MemoryEvent(event_type=MemoryEventType.UPDATE),
     )
-    snapshot = store.read_dream_snapshot("project", observation_ids=[second.id], change_ids=[])
+    snapshot = store.read_dream_snapshot("project", observation_ids=[second.id])
     assert {item.id for item in snapshot.items} == {"stable"}
-    assert any(event.event_type == MemoryEventType.UPDATE for event in snapshot.events)
 
 
 def test_early_episode_reads_later_terminal_outcome(tmp_path: Path) -> None:
@@ -448,7 +402,7 @@ def test_history_target_follows_merge_to_current_keeper(tmp_path: Path) -> None:
                 DreamOperation(
                     action="add",
                     new_id="old",
-                    text="old-label",
+                    text="old-label uv",
                     evidence=first.evidence,
                     reason="建立",
                 ),
@@ -459,10 +413,9 @@ def test_history_target_follows_merge_to_current_keeper(tmp_path: Path) -> None:
         ),
         result=GenerationResult(namespace="project", stage="dream", status="completed"),
     )
-    keeper = store.add_item(
-        MemoryItem(text="old-label canonical"), event=MemoryEvent(event_type=MemoryEventType.ADD)
-    )
-    snapshot = store.read_dream_snapshot("project", observation_ids=[])
+    keeper = store.add_item(MemoryItem(text="uv canonical"))
+    merge_input = _flush(store, _episode(store))
+    snapshot = store.read_dream_snapshot("project", observation_ids=[merge_input.id])
     assert store.commit_dream(
         snapshot,
         DreamPlan(
@@ -472,10 +425,15 @@ def test_history_target_follows_merge_to_current_keeper(tmp_path: Path) -> None:
                     target_id=keeper.id,
                     merge_ids=("old",),
                     text="canonical current fact",
-                    evidence=keeper.evidence,
+                    evidence=merge_input.evidence,
                     reason="统一",
                 ),
-            )
+            ),
+            resolutions=(
+                ObservationResolution(
+                    observation_id=merge_input.id, item_id=keeper.id, reason="统一"
+                ),
+            ),
         ),
         result=GenerationResult(namespace="project", stage="dream", status="completed"),
     )
@@ -490,7 +448,7 @@ def test_history_target_follows_merge_to_current_keeper(tmp_path: Path) -> None:
 def test_disjoint_record_spans_do_not_force_unrelated_history_into_snapshot(tmp_path: Path) -> None:
     store = SQLiteMemoryStore(tmp_path / "memory.db")
     episode = MemoryEpisode(records=(MemoryRecord(id="m", text="abcdef"),))
-    store.add_episode(episode, event=MemoryEvent(event_type=MemoryEventType.OBSERVE))
+    store.add_episode(episode)
     first = MemoryObservation(
         text="apples",
         reason="材料",
@@ -545,22 +503,22 @@ def test_invalid_metadata_rolls_back_through_domain_error(tmp_path: Path) -> Non
     with pytest.raises(IrisMemoryError, match="JSON"):
         store.add_item(
             MemoryItem(text="valid text", metadata={"object": object()}),
-            event=MemoryEvent(event_type=MemoryEventType.ADD),
         )
     assert store.list_items(["project"]) == []
 
 
-def test_dream_delete_preserves_evidence_and_does_not_create_new_change(tmp_path: Path) -> None:
+def test_dream_delete_preserves_evidence(tmp_path: Path) -> None:
     store = SQLiteMemoryStore(tmp_path / "memory.db")
+    observation = _flush(store, _episode(store))
     item = store.add_item(
-        MemoryItem(text="obsolete convention"),
-        event=MemoryEvent(event_type=MemoryEventType.ADD),
+        MemoryItem(text="obsolete uv convention", evidence=observation.evidence),
     )
     snapshot = store.read_dream_snapshot("project")
     assert store.commit_dream(
         snapshot,
         DreamPlan(
-            operations=(DreamOperation(action="delete", target_id=item.id, reason="已明确失效"),)
+            operations=(DreamOperation(action="delete", target_id=item.id, reason="已明确失效"),),
+            resolutions=(ObservationResolution(observation_id=observation.id, reason="失效"),),
         ),
         result=GenerationResult(namespace="project", stage="dream", status="completed"),
     )
@@ -570,29 +528,6 @@ def test_dream_delete_preserves_evidence_and_does_not_create_new_change(tmp_path
     assert retired.id == item.id and retired.status.value == "deleted"
     assert retired.evidence == item.evidence
     assert retired.deleted_at is not None
-    event = store.list_events("project", item_id=item.id)[0]
-    assert event.event_type is MemoryEventType.DREAM
-    assert event.before["status"] == "active" and event.after["status"] == "deleted"
-    assert store.generation_state("project").pending_changes == 0
-    assert store.read_namespace_state("project").item_revision == 2
-
-
-def test_dream_only_consumes_explicit_changes_selected_in_snapshot(tmp_path: Path) -> None:
-    store = SQLiteMemoryStore(tmp_path / "memory.db")
-    first_event = MemoryEvent(event_type=MemoryEventType.ADD)
-    second_event = MemoryEvent(event_type=MemoryEventType.ADD)
-    store.add_item(MemoryItem(text="apples"), event=first_event)
-    store.add_item(MemoryItem(text="bananas"), event=second_event)
-    snapshot = store.read_dream_snapshot("project", change_ids=[first_event.id])
-    assert [change.event_id for change in snapshot.changes] == [first_event.id]
-    assert store.commit_dream(
-        snapshot,
-        DreamPlan(),
-        result=GenerationResult(namespace="project", stage="dream", status="completed"),
-    )
-    remaining = store.read_dream_snapshot("project")
-    assert [change.event_id for change in remaining.changes] == [second_event.id]
-    assert store.generation_state("project").pending_changes == 1
     assert store.read_namespace_state("project").item_revision == 2
 
 
@@ -600,12 +535,11 @@ def test_two_observations_support_existing_item_without_new_identity(tmp_path: P
     store = SQLiteMemoryStore(tmp_path / "memory.db")
     item = store.add_item(
         MemoryItem(text="项目使用 uv"),
-        event=MemoryEvent(event_type=MemoryEventType.ADD),
     )
     first_record = MemoryRecord(id="user-message", role="user", text="本项目用 uv")
     second_record = MemoryRecord(id="tool-result", role="tool", text="uv 项目配置已存在")
     episode = MemoryEpisode(records=(first_record, second_record))
-    store.add_episode(episode, event=MemoryEvent(event_type=MemoryEventType.OBSERVE))
+    store.add_episode(episode)
     observations = tuple(
         MemoryObservation(
             text="项目使用 uv",
@@ -665,3 +599,31 @@ def test_two_observations_support_existing_item_without_new_identity(tmp_path: P
     assert {state.observation.evidence for state in states} == {
         observation.evidence for observation in observations
     }
+
+
+def test_support_extends_evidence_without_duplicate_references(tmp_path: Path) -> None:
+    """补充证据保留已有引用，并合并模型重复提交的相同引用。"""
+    store = SQLiteMemoryStore(tmp_path / "memory.db")
+    episode = _episode(store)
+    current = MemoryEvidenceRef(kind="episode", source_id=episode.id, record_id="message-1", end=5)
+    item = store.add_item(MemoryItem(text="使用 uv", evidence=(current,)))
+    observation = _flush(store, _episode(store))
+    (new_ref,) = observation.evidence
+    snapshot = store.read_dream_snapshot("project")
+    plan = DreamPlan(
+        operations=(
+            DreamOperation(
+                action="support", target_id=item.id, evidence=(new_ref, new_ref), reason="补充来源"
+            ),
+        ),
+        resolutions=(
+            ObservationResolution(
+                observation_id=observation.id, item_id=item.id, reason="保持原结论"
+            ),
+        ),
+    )
+    result = GenerationResult(namespace="project", stage="dream", status="completed")
+    assert store.commit_dream(snapshot, plan, result=result)
+    updated = store.get_item(item.id, ["project"])
+    assert updated.evidence == (current, new_ref)
+    assert updated.text == item.text

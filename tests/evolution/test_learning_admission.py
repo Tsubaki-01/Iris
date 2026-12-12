@@ -14,7 +14,6 @@ from iris.exceptions import IrisEvolutionError
 
 from .test_materials import _block, _result, _source
 from .test_project_skill import prepare
-from .test_publications import reopen
 from .test_query_boundaries import _deny_large_columns
 
 
@@ -152,10 +151,6 @@ async def test_empty_sources_settle_without_provider_budget_or_skill_reads(
     assert provider.requests == []
     assert service.store.read_pending(allowed_sources=empty_scope).items == ()
     assert service.store.read_pending(allowed_sources=frozenset({("host", "run")})).items
-    entry = service.get_publication(result.publication_id)
-    assert entry is not None and entry.detail is not None
-    assert entry.detail.before_documents == entry.detail.candidate_documents == ()
-    assert entry.detail.publication_state == "not_published"
     assert service.skill_path.read_bytes() == b"\xff"
 
 
@@ -175,25 +170,6 @@ async def test_revision_runs_with_empty_experience_scope(tmp_path: Path) -> None
     assert result.stage == "revision" and result.revision_id == request.id
     assert not result.has_more and len(provider.requests) == 1
     assert (await service.maintain_cycle(scope=scope)).status == "empty"
-
-
-@pytest.mark.asyncio
-async def test_confirmed_recovery_ignores_new_experience_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """已发布未结算的旧工作只补结算，不要求新的 A 准入来源。"""
-    service, provider, scope = prepare(tmp_path)
-
-    def fail_settlement(record: object) -> None:
-        raise IrisEvolutionError("暂时无法结算")
-
-    monkeypatch.setattr(service.store, "settle_publication", fail_settlement)
-    with pytest.raises(IrisEvolutionError, match="暂时无法结算"):
-        await service.maintain_cycle(scope=scope)
-    restarted = reopen(service)
-    result = await restarted.maintain_cycle(scope=replace(scope, experience_sources=frozenset()))
-    assert result.status == "updated" and not result.has_more
-    assert len(provider.requests) == 1
 
 
 @pytest.mark.asyncio
