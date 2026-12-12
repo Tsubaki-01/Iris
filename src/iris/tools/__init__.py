@@ -12,7 +12,6 @@ from .base import (
     ToolDefinition,
     ToolErrorInfo,
     ToolExecutionContext,
-    ToolExecutionMode,
     ToolResult,
     ToolTimeoutOwner,
 )
@@ -102,7 +101,6 @@ __all__ = [
     "ToolDefinition",
     "ToolErrorInfo",
     "ToolExecutionContext",
-    "ToolExecutionMode",
     "ToolEffectGuard",
     "ToolExecutor",
     "PreparedToolCall",

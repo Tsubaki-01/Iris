@@ -113,30 +113,14 @@ class ContextBuilder:
             )
         if addendum:
             rendered = f"{rendered}\n\n{addendum}"
-        _validate_max_chars(
-            rendered,
-            section_name=section_name,
-            max_chars=section.max_chars,
-        )
+        if section.max_chars is not None and len(rendered) > section.max_chars:
+            raise IrisContextError(
+                "context section 超出字符上限",
+                section=section_name,
+                limit=section.max_chars,
+                actual=len(rendered),
+            )
         return rendered
-
-
-def _validate_max_chars(
-    rendered: str,
-    *,
-    section_name: SectionName,
-    max_chars: int | None,
-) -> None:
-    if max_chars is None:
-        return
-    actual = len(rendered)
-    if actual > max_chars:
-        raise IrisContextError(
-            "context section 超出字符上限",
-            section=section_name,
-            limit=max_chars,
-            actual=actual,
-        )
 
 
 def _enabled_slots(section: ContextSection) -> list[ContextSlot]:

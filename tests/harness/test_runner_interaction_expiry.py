@@ -68,7 +68,10 @@ async def test_resume_at_interaction_expiry_terminalizes_without_tool_effect(
 
 
 @pytest.mark.asyncio
-async def test_earlier_run_deadline_wins_over_later_interaction_expiry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("deadline_seconds", [5, 10])
+async def test_run_deadline_wins_at_or_before_interaction_expiry(
+    tmp_path: Path, deadline_seconds: int
+) -> None:
     registry = ToolRegistry()
 
     def write(value: str) -> str:
@@ -97,7 +100,7 @@ async def test_earlier_run_deadline_wins_over_later_interaction_expiry(tmp_path:
         AgentRunRequest(input="写入", run_id="run-deadline"),
         options=AgentRunOptions(
             limits=RunLimits(
-                deadline_at=clock.now() + timedelta(seconds=5),
+                deadline_at=clock.now() + timedelta(seconds=deadline_seconds),
                 interaction_timeout_seconds=10,
             )
         ),
@@ -112,6 +115,8 @@ async def test_earlier_run_deadline_wins_over_later_interaction_expiry(tmp_path:
     )
 
     assert result.run.stop_reason is RunStopReason.DEADLINE_EXCEEDED
+    closed = store.load_interaction(waiting.pending_interaction.interaction_id)
+    assert closed is not None and closed.close_reason == "deadline_exceeded"
     [tool_result] = store.load_session("default").messages[-1].tool_results
     assert tool_result.tool_use_id == "write"
     assert tool_result.metadata["error"]["code"] == "TOOL_NOT_STARTED"

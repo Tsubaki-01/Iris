@@ -15,8 +15,9 @@ from typing import Any, BinaryIO, cast
 from uuid import uuid4
 
 from ..exceptions import IrisCommandCleanupError, IrisCommandError, IrisToolOutcomeUnknownError
-from ._output import OutputBuffer
+from ._output import OutputBuffer, build_command_outcome
 from ._python import PYTHON_LOADER_SOURCE, write_python_source
+from ._tasks import observe_completion, wait_for_close
 from .models import (
     CommandMode,
     CommandOutcome,
@@ -90,12 +91,6 @@ class _Call:
     source_path: Path | None = None
 
 
-def _observe_completion(task: asyncio.Task[Any]) -> None:
-    """取回后台停止异常；显式等待者仍会收到同一个失败。"""
-    if not task.cancelled():
-        task.exception()
-
-
 async def _launch_windows_shell(
     loop: asyncio.AbstractEventLoop,
     protocol: _ProcessProtocol,
@@ -137,7 +132,7 @@ class _NativeStopOperation:
             call.stop_requested.set()
         self._stopped = asyncio.create_task(self._stop())
         self._drained = asyncio.create_task(self._drain())
-        self._drained.add_done_callback(_observe_completion)
+        self._drained.add_done_callback(observe_completion)
 
     def retry(self) -> None:
         """显式重试失败的停止，保留同一操作与已确认事实。"""
@@ -145,7 +140,7 @@ class _NativeStopOperation:
             if self._stopped.exception() is not None:
                 self._stopped = asyncio.create_task(self._stop())
             self._drained = asyncio.create_task(self._drain())
-            self._drained.add_done_callback(_observe_completion)
+            self._drained.add_done_callback(observe_completion)
 
     async def _stop(self) -> CommandStopReceipt:
         results = await asyncio.gather(
@@ -207,7 +202,9 @@ class NativeCommandService:
             try:
                 await pending.wait_drained()
             except asyncio.CancelledError:
-                return self._outcome(
+                return build_command_outcome(
+                    CommandMode.NATIVE,
+                    self._workspace_root,
                     request,
                     CommandStatus.CANCELLED,
                     started,
@@ -253,13 +250,7 @@ class NativeCommandService:
             self._close_task.done() and self._close_task.exception() is not None
         ):
             self._close_task = asyncio.create_task(self._close())
-        while True:
-            try:
-                await asyncio.shield(self._close_task)
-                return
-            except asyncio.CancelledError:
-                if self._close_task.done():
-                    return self._close_task.result()
+        await wait_for_close(self._close_task)
 
     async def _close(self) -> None:
         scopes = {call.scope.session_id: call.scope for call in self._calls.values()}
@@ -294,8 +285,13 @@ class NativeCommandService:
             if protocol is None:
                 receipt = await cast(_NativeStopOperation, call.stop_operation).wait_stopped()
                 await self._release_call(call)
-                return self._outcome(
-                    call.request, CommandStatus.CANCELLED, started, receipt=receipt
+                return build_command_outcome(
+                    CommandMode.NATIVE,
+                    self._workspace_root,
+                    call.request,
+                    CommandStatus.CANCELLED,
+                    started,
+                    receipt=receipt,
                 )
             status = CommandStatus.EXITED
             stop_requested = asyncio.create_task(call.stop_requested.wait())
@@ -316,7 +312,9 @@ class NativeCommandService:
             if call.interrupted:
                 status = CommandStatus.CANCELLED
             await self._release_call(call)
-            return self._outcome(
+            return build_command_outcome(
+                CommandMode.NATIVE,
+                self._workspace_root,
                 call.request,
                 status,
                 started,
@@ -487,29 +485,6 @@ class NativeCommandService:
                 raise IrisCommandCleanupError("Native 输出 transport 无法关闭") from error
         call.released = True
         self._calls.pop((call.scope.run_id, call.request.call_id), None)
-
-    def _outcome(
-        self,
-        request: CommandRequest,
-        status: CommandStatus,
-        started: float,
-        *,
-        exit_code: int | None = None,
-        output: OutputBuffer | None = None,
-        stderr: str = "",
-        receipt: CommandStopReceipt | None = None,
-    ) -> CommandOutcome:
-        return CommandOutcome(
-            mode=CommandMode.NATIVE,
-            status=status,
-            exit_code=exit_code,
-            stdout="" if output is None else output.stdout,
-            stderr=stderr if output is None else output.stderr,
-            output_stats=(output or OutputBuffer()).stats,
-            duration_seconds=asyncio.get_running_loop().time() - started,
-            cwd=request.cwd.relative_to(self._workspace_root).as_posix(),
-            stop_receipt=receipt,
-        )
 
 
 __all__ = ["NativeCommandService"]

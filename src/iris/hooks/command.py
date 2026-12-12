@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -23,24 +23,17 @@ from ..command.models import (
 from ..command.service import CommandBinding
 from ..exceptions import (
     IrisCancellationRequestedError,
-    IrisCommandCleanupError,
     IrisHookError,
     IrisHookProtocolError,
-    IrisToolOutcomeUnknownError,
 )
-from ._dispatch_types import HookControl, HookControlOrigin, HookInvocationOutcome
+from ._control import CONTROL_ERRORS, control_from_error
+from ._dispatch_types import HookControl, HookInvocationOutcome
 from .models import HookEvent, HookResult, ToolAfterResult, ToolBeforeResult, event_to_dict
 
 if TYPE_CHECKING:
     from ..tools.base import CancellationSignal
 
 logger = logging.getLogger(__name__)
-_CONTROL_ERRORS = (
-    asyncio.CancelledError,
-    IrisCancellationRequestedError,
-    IrisToolOutcomeUnknownError,
-    IrisCommandCleanupError,
-)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -70,7 +63,7 @@ class CommandHookAdapter:
         scope = CommandScope(event.run_id or "", event.session_id)
         try:
             outcome = await self.binding.service.execute(scope, request)
-        except _CONTROL_ERRORS as error:
+        except CONTROL_ERRORS as error:
             return HookInvocationOutcome(control=_error_control(error, slot, call_id, cancellation))
         slot.record(status=outcome.status, receipt=outcome.stop_receipt)
         if outcome.stderr:
@@ -101,7 +94,7 @@ class CommandHookAdapter:
         if slot.receipt is not None:
             try:
                 await self.binding.service.wait_drained(slot.receipt)
-            except _CONTROL_ERRORS as error:
+            except CONTROL_ERRORS as error:
                 return HookInvocationOutcome(
                     control=_error_control(error, slot, call_id, cancellation)
                 )
@@ -142,28 +135,11 @@ def _error_control(
     cancellation: CancellationSignal | None,
 ) -> HookControl:
     """将原异常及命令事实合入本次唯一槽，取消与 unknown 可同时存在。"""
-    unknown: IrisToolOutcomeUnknownError | None = None
-    origin: HookControlOrigin
-    if isinstance(error, IrisToolOutcomeUnknownError):
-        slot.record(receipt=error.stop_receipt)
-        unknown = error
-        origin = "unknown"
-    elif isinstance(error, IrisCommandCleanupError):
-        slot.record(cleanup_error=error)
-        if error.command_outcome is not None:
-            slot.record(
-                status=error.command_outcome.status,
-                receipt=error.command_outcome.stop_receipt,
-            )
-        origin = "cleanup"
-    elif isinstance(error, IrisCancellationRequestedError):
-        origin = "run_cancelled"
-    else:
-        origin = "task_cancelled"
+    control = control_from_error(error, slot, call_id)
     pending = _pending_control(slot, call_id, cancellation)
     if pending is not None and not isinstance(error, asyncio.CancelledError):
-        origin, error = pending.origin, pending.error
-    return HookControl(origin, error, slot, call_id, unknown_error=unknown)
+        return replace(pending, unknown_error=control.unknown_error)
+    return control
 
 
 def _parse_output(event: HookEvent, outcome: CommandOutcome) -> HookResult:

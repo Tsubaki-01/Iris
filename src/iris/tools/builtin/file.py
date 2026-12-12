@@ -19,10 +19,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import unified_diff
 from fnmatch import fnmatchcase
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Generic, Literal, TextIO, TypeVar, cast
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from ...exceptions import IrisToolExecutionError, IrisToolValidationError
 from ...message import ImageBlock, TextBlock, image_reference_text
@@ -161,16 +162,8 @@ class EditFileInput(BaseModel):
     """
 
     file_path: str
-    old_string: str
+    old_string: str = Field(min_length=1)
     new_string: str
-
-    @field_validator("old_string")
-    @classmethod
-    def _validate_old_string(cls, value: str) -> str:
-        """替换源字符串不能为空。"""
-        if not value:
-            raise ValueError("old_string 不能为空")
-        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,15 +259,6 @@ class WorkspaceFileService:
         if context.read_state is None:
             context.read_state = ReadFileState()
         return context.read_state
-
-    def record_read(self, path: Path, context: ToolExecutionContext) -> None:
-        """记录文件已读状态，供后续写入做乐观锁校验。
-
-        Args:
-            path (Path): 已读取的真实文件路径。
-            context (ToolExecutionContext): 当前工具执行上下文。
-        """
-        self.ensure_read_state(context).update(path)
 
     def require_fresh_read(self, path: Path, context: ToolExecutionContext) -> None:
         """要求文件已读且 mtime/size 未变化。
@@ -426,37 +410,23 @@ class WorkspaceFileService:
             ):
                 return import_tool_image(path, context, name=path.name), None
             source_revision = self._memory_source(path, handle)
-            content = read_text_page(
+            read_page = partial(
+                read_text_page,
                 handle,
                 offset=offset,
                 column=params.column,
                 limit=limit,
                 with_line_numbers=params.with_line_numbers,
-                max_chars=max_chars,
             )
+            content = read_page(max_chars=max_chars)
             warning = self._memory_warning(path, source_revision)
             if warning is not None:
                 prefix = f"{warning}\n\n"
                 if len(prefix) + len(content) > max_chars:
                     handle.seek(0)
-                    content = read_text_page(
-                        handle,
-                        offset=offset,
-                        column=params.column,
-                        limit=limit,
-                        with_line_numbers=params.with_line_numbers,
-                        max_chars=max_chars - len(prefix),
-                    )
+                    content = read_page(max_chars=max_chars - len(prefix))
                 content = prefix + content
-            stat = os.fstat(handle.fileno())
-        return (
-            content,
-            ReadFileRecord(
-                path=path,
-                mtime_ns=stat.st_mtime_ns,
-                size_bytes=stat.st_size,
-            ),
-        )
+            return content, _opened_file_record(path, handle)
 
     def read_text_observed(
         self,
@@ -484,12 +454,7 @@ class WorkspaceFileService:
             warning = self._memory_warning(path, source_revision)
             if warning is not None:
                 text = f"{warning}\n\n{text}"
-            stat = os.fstat(handle.fileno())
-        return text, ReadFileRecord(
-            path=path,
-            mtime_ns=stat.st_mtime_ns,
-            size_bytes=stat.st_size,
-        )
+            return text, _opened_file_record(path, handle)
 
     @contextmanager
     def _open_text(
@@ -614,13 +579,12 @@ class WorkspaceFileService:
                             relative = path.relative_to(workspace_root)
                             matches.append(f"{relative}:{line_number}: {line}")
                             if len(matches) >= params.max_results:
-                                warning = self._memory_warning(path, source_revision)
-                                if warning is not None:
-                                    warnings[warning] = None
-                                return "\n".join([*warnings, *matches])
+                                break
                     warning = self._memory_warning(path, source_revision)
                     if warning is not None:
                         warnings[warning] = None
+                    if len(matches) >= params.max_results:
+                        return "\n".join([*warnings, *matches])
                 except UnicodeDecodeError:
                     continue
 
@@ -997,6 +961,12 @@ def _file_mutation_context(context: ToolExecutionContext) -> ToolExecutionContex
             )
         }
     )
+
+
+def _opened_file_record(path: Path, handle: TextIO) -> ReadFileRecord:
+    """记录实际读取的文件，避免读取期间同名路径被替换。"""
+    stat = os.fstat(handle.fileno())
+    return ReadFileRecord(path=path, mtime_ns=stat.st_mtime_ns, size_bytes=stat.st_size)
 
 
 def _written_file_record(path: Path) -> ReadFileRecord:

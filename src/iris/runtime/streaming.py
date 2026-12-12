@@ -77,34 +77,6 @@ class RuntimeEventSink(Protocol):
         """
 
 
-def _runtime_stream_event(
-    kind: _RuntimeStreamEventKind,
-    *,
-    run_id: str,
-    session_id: str,
-    activation_id: str,
-    step_index: int,
-    model_event: ModelStreamEvent | None = None,
-    tool_call_id: str | None = None,
-    tool_name: str | None = None,
-    tool_ordinal: int | None = None,
-    tool_result: ToolResult | None = None,
-) -> RuntimeStreamEvent:
-    """从 trusted runtime objects 构造唯一的 live event 形状。"""
-    return RuntimeStreamEvent(
-        kind=kind,
-        run_id=run_id,
-        session_id=session_id,
-        activation_id=activation_id,
-        step_index=step_index,
-        model_event=model_event,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        tool_ordinal=tool_ordinal,
-        tool_result=tool_result,
-    )
-
-
 class _LiveToolEffectGuard:
     """在 durable claim 成功后发布 ``tool.started``。"""
 
@@ -127,7 +99,7 @@ class _LiveToolEffectGuard:
         """先执行既有 effect guard，再同步发布 started fact。"""
         self._guard.before_effect(prepared)
         self._sink.emit(
-            _runtime_stream_event(
+            RuntimeStreamEvent(
                 "tool.started",
                 run_id=self._activation.run_id,
                 session_id=self._activation.session_id,

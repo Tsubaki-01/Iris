@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from ..agents import AgentConfig
@@ -95,19 +96,25 @@ class _GoalControl:
             self.schedule_locked()
             return self._result("scheduled")
 
+    @contextmanager
+    def _stopped_mutation(self) -> Iterator[None]:
+        """在准入锁内停止自动推进，并在变更失败时发布错误。"""
+        self.manager._require_open()
+        self.disarm()
+        try:
+            self.reconcile_locked()
+            yield
+            self.error = None
+        except Exception as exc:
+            self.fail(exc)
+            raise
+
     @recovery_operation
     async def edit(self, input_data: GoalEditInput) -> GoalControlResult:
         """在同一准入锁内读取版本并编辑，暂停后续轮次。"""
         async with self.manager._lock:
-            self.manager._require_open()
-            self.disarm()
-            try:
-                self.reconcile_locked()
+            with self._stopped_mutation():
                 self.service.edit_validated(self._current().ref, input_data)
-                self.error = None
-            except Exception as exc:
-                self.fail(exc)
-                raise
             return self._result("stopped")
 
     async def pause(self, reason: GoalReason) -> GoalControlResult:
@@ -121,37 +128,23 @@ class _GoalControl:
     @recovery_operation
     async def _stop(self, reason: GoalReason, *, complete: bool) -> GoalControlResult:
         async with self.manager._lock:
-            self.manager._require_open()
-            self.disarm()
-            try:
-                self.reconcile_locked()
+            with self._stopped_mutation():
                 goal = self._current()
                 if complete:
                     self.service.complete(goal.ref, reason=reason)
                 else:
                     self.service.pause(goal.ref, reason=reason)
-                self.error = None
-            except Exception as exc:
-                self.fail(exc)
-                raise
             return self._result("stopped")
 
     @recovery_operation
     async def clear(self) -> GoalControlResult:
         """清除当前选择，保留旧 Run 及其绑定。"""
         async with self.manager._lock:
-            self.manager._require_open()
-            self.disarm()
-            try:
-                self.reconcile_locked()
+            with self._stopped_mutation():
                 current = self.service.get_current(self.manager._session_id)
                 self.service.clear(
                     self.manager._session_id, expected=None if current is None else current.ref
                 )
-                self.error = None
-            except Exception as exc:
-                self.fail(exc)
-                raise
             return self._result("stopped")
 
     @recovery_operation
@@ -226,19 +219,9 @@ class _GoalControl:
                 return self._result("waiting")
             self.disarm()
             self.service.resume(goal.ref)
-            started = asyncio.Event()
-            task = asyncio.create_task(
-                self.runner._recover_managed(
-                    run_id,
-                    expected_activation_id=expected_activation_id,
-                    steering=self.manager._steering,
-                    durable_event_callback=self.manager._relay_run_event,
-                    activation_started=started,
-                )
+            task, started = self.manager._create_recovery_task_locked(
+                run_id, expected_activation_id
             )
-            self.manager._current_task = task
-            self.manager._admission_started = started
-            self.manager._attach_settlement_callback(task, run_id, submission=None)
             self.manager._refresh_control(run=self.runner.get_run(run_id))
             self._resume_arming = task
             goal_id = goal.goal_id

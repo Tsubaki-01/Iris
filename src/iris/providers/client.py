@@ -15,9 +15,9 @@ Example:
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
-from typing import Any, Literal, cast
+from typing import Any, Literal
 from uuid import uuid4
 
 import litellm
@@ -31,9 +31,9 @@ from ..exceptions import (
 )
 from ..message.llm import LLMRequest, LLMResponse
 from ..message.streaming import ModelStreamEvent, ModelStreamScope
-from ._chat_completions_streaming import _iter_chat_completions_events
-from ._responses_streaming import _iter_responses_events
-from ._stream_utils import failed_before_start
+from ._chat_completions_streaming import ChatCompletionsStreamAccumulator
+from ._responses_streaming import ResponsesStreamAccumulator
+from ._stream_utils import failed_before_start, iter_stream_events
 from .chat_completions import ChatCompletionsAdapter
 from .responses import ResponsesAdapter
 
@@ -72,16 +72,18 @@ class ProviderClient(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     _adapter: ResponsesAdapter | ChatCompletionsAdapter = PrivateAttr()
-    _stream_iterator: Callable[..., AsyncGenerator[ModelStreamEvent, None]] = PrivateAttr()
+    _accumulator_type: type[ResponsesStreamAccumulator | ChatCompletionsStreamAccumulator] = (
+        PrivateAttr()
+    )
 
     def model_post_init(self, context: Any) -> None:
         """构造时选定协议，后续请求不重新选择或回退。"""
         if self.api_style == "responses":
             self._adapter = ResponsesAdapter()
-            self._stream_iterator = _iter_responses_events
+            self._accumulator_type = ResponsesStreamAccumulator
         else:
             self._adapter = ChatCompletionsAdapter()
-            self._stream_iterator = _iter_chat_completions_events
+            self._accumulator_type = ChatCompletionsStreamAccumulator
 
     def estimate_input_tokens(self, request: LLMRequest) -> int:
         """从所选协议的实际输入投影本地计量输入，不发起生成请求。
@@ -141,7 +143,7 @@ class ProviderClient(BaseModel):
             )
         try:
             response = await self._adapter.invoke(self._to_adapter_kwargs(request))
-            return self._parse_response(response)
+            return self._adapter.parse_response(self._as_mapping(response), provider=self.provider)
         except Exception as exc:
             raise self._map_provider_error(exc) from exc
 
@@ -180,13 +182,9 @@ class ProviderClient(BaseModel):
             )
             return
 
+        accumulator = self._accumulator_type(scope=scope, as_mapping=self._as_mapping)
         async with aclosing(
-            self._stream_iterator(
-                cast(AsyncIterator[Any], raw_stream),
-                scope=scope,
-                as_mapping=self._as_mapping,
-                error_mapper=self._map_provider_error,
-            )
+            iter_stream_events(raw_stream, accumulator, self._map_provider_error)
         ) as events:
             async for event in events:
                 yield event
@@ -221,10 +219,6 @@ class ProviderClient(BaseModel):
         if model.split("/", 1)[0] == provider:
             return model
         return f"{provider}/{model}"
-
-    def _parse_response(self, response: Any) -> LLMResponse:
-        """将所选协议的完整响应转换为 Iris 标准响应。"""
-        return self._adapter.parse_response(self._as_mapping(response), provider=self.provider)
 
     def _map_provider_error(self, exc: Exception) -> IrisProviderError:
         """将 LiteLLM 调用异常映射为 Iris provider 异常。"""

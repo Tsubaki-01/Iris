@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, get_type_hints
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from ..exceptions import IrisToolValidationError
 
@@ -78,6 +78,14 @@ class DocstringSchemaExtractor:
             elif section in {"example", "examples"}:
                 info.examples.append(stripped)
         return info
+
+
+def validate_tool_input[T: BaseModel](model: type[T], params: dict[str, Any], name: str) -> T:
+    """解析工具原始参数，将字段错误保留到工具校验异常中。"""
+    try:
+        return model.model_validate(params)
+    except ValidationError as exc:
+        raise IrisToolValidationError(f"{name} 参数校验失败", errors=exc.errors()) from exc
 
 
 def schema_from_pydantic_model(model: type[BaseModel]) -> dict[str, Any]:

@@ -31,7 +31,6 @@ from ..lifecycle import (
     RunCheckpoint,
     RunCommit,
     RunControlSnapshot,
-    RunEvent,
     RunEventKind,
     RunPhase,
     RunRecord,
@@ -60,7 +59,7 @@ from ..runtime import (
     RuntimeToolResultCommit,
     ToolCallClaim,
 )
-from ..runtime.streaming import _runtime_stream_event
+from ..runtime.streaming import RuntimeStreamEvent
 from ..tools import ToolResult
 from ..tools.subagent import ChildWaiting, SubagentParentCall, SubagentRouteTable
 from ._events import _RunEventCollector
@@ -190,33 +189,27 @@ class StoreRuntimeCommitPort(RuntimeCommitPort):
         self._require_cursor(cursor)
         if self._reusable_model_reservation:
             self._reusable_model_reservation = False
-            return ModelStepReservation(
-                granted=True,
-                step_index=cursor.step_index,
-                cursor=cursor,
-                remaining_model_steps=(
-                    self._run.options.limits.max_model_steps - self._run.usage.model_steps_reserved
-                ),
-                remaining_deadline_seconds=self.remaining_deadline_seconds(),
+            granted = True
+        else:
+            reservation = self._store.reserve_model_step(
+                ReserveModelStep(
+                    run_id=self._run.run_id,
+                    expected_run_revision=self._run.revision,
+                    activation_id=self._activation_id,
+                    now=self._clock(),
+                )
             )
-        reservation = self._store.reserve_model_step(
-            ReserveModelStep(
-                run_id=self._run.run_id,
-                expected_run_revision=self._run.revision,
-                activation_id=self._activation_id,
-                now=self._clock(),
-            )
-        )
-        self._accept(reservation.commit)
-        if not reservation.granted:
-            self._writable = False
+            self._accept(reservation.commit)
+            granted = reservation.granted
+            if not granted:
+                self._writable = False
         return ModelStepReservation(
-            granted=reservation.granted,
+            granted=granted,
             step_index=cursor.step_index,
             cursor=cursor,
             remaining_model_steps=(
                 self._run.options.limits.max_model_steps - self._run.usage.model_steps_reserved
-                if reservation.granted
+                if granted
                 else 0
             ),
             remaining_deadline_seconds=self.remaining_deadline_seconds(),
@@ -401,11 +394,7 @@ class StoreRuntimeCommitPort(RuntimeCommitPort):
             session_revision=self._session_revision + bool(suspension.message_delta),
             resumability=suspension.resumability,
         )
-        interaction = self._pending_interaction(
-            suspension,
-            checkpoint=checkpoint,
-            now=now,
-        )
+        interaction = self._pending_interaction(suspension, now=now)
         prepared_tool_calls = self._new_prepared_records(
             suspension.prepared_tool_calls,
             now=now,
@@ -595,7 +584,7 @@ class StoreRuntimeCommitPort(RuntimeCommitPort):
         self._event_collector.record(events)
 
     def _control_snapshot(self) -> RunControlSnapshot:
-        return RunControlSnapshot(
+        return RunControlSnapshot.model_construct(
             run_id=self._run.run_id,
             session_id=self._run.session_id,
             phase=self._run.phase,
@@ -737,7 +726,6 @@ class StoreRuntimeCommitPort(RuntimeCommitPort):
         self,
         suspension: RuntimeSuspension,
         *,
-        checkpoint: RunCheckpoint,
         now: datetime,
     ) -> HumanInteraction:
         expires_at = suspension.expires_at
@@ -847,10 +835,8 @@ class _ResumedSubagentParent:
     """WAITING finalize 同一 commit 所返回的可执行 parent facts。"""
 
     run: RunRecord
-    checkpoint: RunCheckpoint
     activation_id: str
     cursor: RuntimeCursor
-    events: tuple[RunEvent, ...]
 
 
 class _WaitingSubagentContinuationAdapter:
@@ -940,7 +926,7 @@ class _WaitingSubagentContinuationAdapter:
         cursor = RuntimeCursor.model_validate(checkpoint.engine_cursor)
         self._events.record(commit.events)
         self._publish_live_fact(
-            _runtime_stream_event(
+            RuntimeStreamEvent(
                 "tool.completed",
                 run_id=parent_run.run_id,
                 session_id=parent_run.session_id,
@@ -952,7 +938,7 @@ class _WaitingSubagentContinuationAdapter:
                 tool_result=result,
             )
         )
-        return _ResumedSubagentParent(commit.run, checkpoint, activation_id, cursor, commit.events)
+        return _ResumedSubagentParent(commit.run, activation_id, cursor)
 
     def _tool_record(self, call: SubagentParentCall) -> RunToolCallRecord:
         """按 exact parent key 读取 builder 所需工具事实。"""

@@ -661,21 +661,12 @@ class EvolutionMaterialStore:
             ).fetchone()
             if row is not None:
                 yield row["id"], _RevisionRouting.model_validate_json(row["routing_json"])
-        cursor: tuple[str, str] | None = None
-        while True:
-            clause = "" if cursor is None else " AND (created_at,id) > (?,?)"
-            rows = database.execute(
-                "SELECT id,created_at,routing_json FROM requests WHERE result_json IS NULL"
-                + clause
-                + " ORDER BY created_at,id LIMIT 64",
-                () if cursor is None else cursor,
-            ).fetchall()
-            if not rows:
-                return
-            for row in rows:
-                if row["id"] != requested_revision_id:
-                    yield row["id"], _RevisionRouting.model_validate_json(row["routing_json"])
-            cursor = rows[-1]["created_at"], rows[-1]["id"]
+        for row in database.execute(
+            "SELECT id,routing_json FROM requests WHERE result_json IS NULL "
+            "AND id IS NOT ? ORDER BY created_at,id",
+            (requested_revision_id,),
+        ):
+            yield row["id"], _RevisionRouting.model_validate_json(row["routing_json"])
 
     @staticmethod
     def _eligible_revisions(

@@ -15,7 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from threading import RLock
-from typing import Any, Protocol, cast
+from typing import cast
 from uuid import uuid4
 
 from ..exceptions import (
@@ -24,7 +24,6 @@ from ..exceptions import (
     IrisGoalStateError,
     IrisRunConflictError,
     IrisRunNotFoundError,
-    IrisRunRecoveryError,
     IrisRunStateError,
 )
 from ..goal.models import GoalAdmission, GoalRunBinding, GoalSettlement, GoalSnapshot
@@ -40,8 +39,6 @@ from ..goal.transitions import (
 from ..hitl.models import (
     HumanInteraction,
     InteractionStatus,
-    PermissionInteractionResponse,
-    QuestionInteractionResponse,
 )
 from ..lifecycle.history import (
     ChildRunPage,
@@ -64,7 +61,6 @@ from ..lifecycle.models import (
     ActivationOutcome,
     ActivationRecord,
     ActivationStatus,
-    CheckpointResumability,
     RecoveryDisposition,
     RunCheckpoint,
     RunControlSnapshot,
@@ -73,9 +69,8 @@ from ..lifecycle.models import (
     RunPhase,
     RunRecord,
     RunResult,
-    RunStopReason,
+    RunSnapshot,
     RunToolCallRecord,
-    RunUsage,
     SessionContextWindow,
     SessionReadState,
     SessionSnapshot,
@@ -108,23 +103,21 @@ from ..lifecycle.store import (
     SuspendRun,
 )
 from ..lifecycle.transitions import (
-    abandon_activation,
-    add_model_failure_usage,
     claim_tool_call,
     commit_tool_call,
     commit_tool_usage,
     replace_run,
-    reserve_model_step,
     settle_activation,
     validate_run_input_transition,
 )
-from ..message.message import Msg, TextBlock
-from ..tools.base import ToolErrorInfo, ToolResult
+from ..message.message import Msg
 from ._compaction import add_compaction_usage, validate_compaction_commit
 from ._context_projection import append_result_projections, validate_context_commit
-from ._navigation import child_run_page, run_page, session_page
+from ._navigation import child_run_page, run_page, session_page, validate_event_cursor
+from ._recovery import build_abandonment, finalize_recovery, restart_recovery, validate_recovery
 from ._session_history import (
     build_fork_point_page,
+    build_message_slice,
     project_fork_point,
     run_message_slice_bounds,
     validate_context_window_initialization,
@@ -132,14 +125,45 @@ from ._session_history import (
 )
 from ._session_projection import advance_session_read_state, protected_run_indices
 from ._subagent import (
+    build_finalization,
+    build_rebind,
     validate_current_proxy,
     validate_final_proxy,
     validate_final_result,
     validate_parent_tool,
     validate_proxy_binding,
 )
-from ._terminal_closure import build_terminal_tool_closure
-from ._tool_results import is_preflight_result
+from ._terminal_closure import (
+    build_cancellation,
+    build_finish,
+    build_terminal_tool_closure,
+    validate_fence,
+    validate_finish,
+)
+from ._tool_results import (
+    bind_interaction_tool,
+    validate_claim,
+    validate_prepared_calls,
+    validate_tool_result,
+)
+from ._transitions import (
+    _ActiveCommand,
+    activation_outcome,
+    build_initial_run,
+    build_model_step,
+    build_reservation,
+    build_resolution,
+    build_resume,
+    closed_interaction,
+    make_event,
+    require_revision,
+    validate_active,
+    validate_checkpoint_replacement,
+    validate_pending_interaction,
+    validate_resolution,
+    validate_session_revision,
+    validate_step_usage,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,17 +184,14 @@ class _PreparedRun:
     events: list[RunEvent]
 
 
+def _run_key(run: RunRecord | RunCursor | ForkPointCursor | RunSnapshot) -> tuple[datetime, str]:
+    """运行列表和分支点共用的稳定升序键。"""
+    return run.created_at, run.run_id
+
+
 def _empty_session(session_id: str) -> _MemorySession:
     """构造尚无原文的内部会话。"""
     return _MemorySession(SessionSnapshot(session_id=session_id), SessionReadState())
-
-
-class _ActiveCommand(Protocol):
-    """Active mutation 共用的 CAS 与 activation fence 输入。"""
-
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
 
 
 class InMemoryLifecycleStore:
@@ -380,7 +401,7 @@ class InMemoryLifecycleStore:
     ) -> tuple[RunRecord, RunToolCallRecord]:
         """在 store 锁内读取并核对 parent admission/mutation envelope。"""
         run = self._require_run(command.parent_run_id)
-        self._require_revision(run, command.expected_parent_run_revision)
+        require_revision(run, command.expected_parent_run_revision)
         self._require_lane(run)
         tool = self._require_tool_call(run.run_id, command.parent_tool_call_id)
         validate_parent_tool(
@@ -427,30 +448,10 @@ class InMemoryLifecycleStore:
                 if old_proxy.status is not InteractionStatus.RESOLVED:
                     raise IrisRunStateError("只能替换已回答 proxy")
             checkpoint = self._require_checkpoint(run.run_id)
-            rebound = checkpoint.model_copy(update={"sequence": checkpoint.sequence + 1})
-            sequence = run.last_event_sequence + 1
-            updated = replace_run(
-                run,
-                phase=RunPhase.WAITING,
-                revision=run.revision + 1,
-                current_activation_id=None,
-                pending_interaction_id=proxy.interaction_id,
-                checkpoint_sequence=rebound.sequence,
-                last_event_sequence=sequence,
-                updated_at=command.now,
-            )
-            event = self._event(
-                updated,
-                RunEventKind.INTERACTION_SUSPENDED,
-                command.now,
-                sequence=sequence,
-                activation_id=command.parent_activation_id,
-                step_index=tool.step_index,
-                correlation_id=proxy.interaction_id,
-            )
+            updated, rebound, event = build_rebind(run, tool, checkpoint, command)
             result = project_result(updated, proxy)
             if old_proxy is not None:
-                closed = self._close_interaction(run, command.now, "subagent_rebind")
+                closed = closed_interaction(old_proxy, command.now, "subagent_rebind")
                 self._interactions[closed.interaction_id] = closed
             if activation is not None:
                 self._activations[activation.activation_id] = settle_activation(
@@ -488,7 +489,7 @@ class InMemoryLifecycleStore:
             checkpoint = self._require_checkpoint(run.run_id)
             next_session = self._append_messages(session, command.message_delta)
             activation_id = command.parent_activation_id or cast(str, command.resume_activation_id)
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 checkpoint,
                 command.checkpoint,
@@ -498,7 +499,6 @@ class InMemoryLifecycleStore:
             )
             activation: ActivationRecord | None = None
             closed: HumanInteraction | None = None
-            events: list[RunEvent] = []
             if command.parent_activation_id is None:
                 proxy = self._require_interaction(run.pending_interaction_id)
                 validate_current_proxy(run, tool, link, proxy, command.proxy_interaction_id)
@@ -516,39 +516,8 @@ class InMemoryLifecycleStore:
                     status=ActivationStatus.ACTIVE,
                     started_at=command.now,
                 )
-                closed = self._close_interaction(run, command.now, "subagent_finalized")
-                events.append(
-                    self._event(
-                        run,
-                        RunEventKind.ACTIVATION_STARTED,
-                        command.now,
-                        sequence=run.last_event_sequence + 1,
-                        activation_id=activation_id,
-                    )
-                )
-            updated = replace_run(
-                run,
-                phase=RunPhase.ACTIVE,
-                revision=run.revision + 1,
-                current_activation_id=activation_id,
-                pending_interaction_id=None,
-                usage=commit_tool_usage(run.usage),
-                checkpoint_sequence=command.checkpoint.sequence,
-                last_event_sequence=run.last_event_sequence + len(events) + 1,
-                updated_at=command.now,
-            )
-            events.append(
-                self._event(
-                    updated,
-                    RunEventKind.TOOL_CALL_COMMITTED,
-                    command.now,
-                    sequence=updated.last_event_sequence,
-                    activation_id=activation_id,
-                    step_index=tool.step_index,
-                    correlation_id=tool.tool_call_id,
-                )
-            )
-            committed = commit_tool_call(tool, result=command.result, now=command.now)
+                closed = closed_interaction(proxy, command.now, "subagent_finalized")
+            updated, committed, events = build_finalization(run, tool, command, activation_id)
             self._runs[run.run_id] = updated
             self._sessions[session.snapshot.session_id] = next_session
             self._checkpoints[run.run_id] = command.checkpoint
@@ -599,52 +568,14 @@ class InMemoryLifecycleStore:
         session = self._sessions.get(command.request.session_id)
         if session is None:
             session = _empty_session(command.request.session_id)
-        if command.initial_checkpoint.session_revision != session.snapshot.revision:
-            raise IrisRunConflictError(
-                "initial checkpoint session revision 不匹配",
-                expected=session.snapshot.revision,
-                actual=command.initial_checkpoint.session_revision,
-            )
-        activation = ActivationRecord(
-            activation_id=command.start_activation_id,
-            run_id=run_id,
-            ordinal=1,
-            kind=ActivationKind.START,
-            status=ActivationStatus.ACTIVE,
-            started_at=command.now,
+        run, activation, events = build_initial_run(
+            command, session.snapshot.revision, len(session.snapshot.messages)
         )
-        run = RunRecord(
-            run_id=run_id,
-            session_id=command.request.session_id,
-            agent_id=command.agent_id,
-            request=command.request,
-            initial_session_message_count=len(session.snapshot.messages),
-            options=command.options,
-            phase=RunPhase.ACTIVE,
-            revision=1,
-            current_activation_id=command.start_activation_id,
-            usage=RunUsage(),
-            checkpoint_sequence=1,
-            last_event_sequence=2,
-            created_at=command.now,
-            started_at=command.now,
-            updated_at=command.now,
-        )
-        events = [
-            self._event(run, RunEventKind.RUN_STARTED, command.now, sequence=1),
-            self._event(
-                run,
-                RunEventKind.ACTIVATION_STARTED,
-                command.now,
-                sequence=2,
-                activation_id=activation.activation_id,
-            ),
-        ]
         return _PreparedRun(
-            commit=RunCommit(run=run, checkpoint=command.initial_checkpoint, events=tuple(events)),
+            commit=RunCommit(run=run, checkpoint=command.initial_checkpoint, events=events),
             session=session,
             activation=activation,
-            events=events,
+            events=list(events),
         )
 
     def _install_created_run(self, prepared: _PreparedRun) -> None:
@@ -662,7 +593,7 @@ class InMemoryLifecycleStore:
         command = deepcopy(command)
         with self._lock:
             run = self._require_run(command.run_id)
-            self._require_revision(run, command.expected_run_revision)
+            require_revision(run, command.expected_run_revision)
             if run.phase is not RunPhase.WAITING:
                 raise IrisRunStateError("只有 waiting run 可以开始新 activation", run_id=run.run_id)
             checkpoint = self._require_checkpoint(run.run_id)
@@ -683,46 +614,8 @@ class InMemoryLifecycleStore:
                 (item.ordinal for item in self._activations.values() if item.run_id == run.run_id),
                 default=0,
             )
-            activation = ActivationRecord(
-                activation_id=command.new_activation_id,
-                run_id=run.run_id,
-                ordinal=ordinal,
-                kind=command.kind,
-                status=ActivationStatus.ACTIVE,
-                started_at=command.now,
-            )
-            rebound = checkpoint.model_copy(
-                update={
-                    "sequence": checkpoint.sequence + 1,
-                    "activation_id": activation.activation_id,
-                }
-            )
-            closed = interaction.model_copy(
-                deep=True,
-                update={
-                    "status": InteractionStatus.CLOSED,
-                    "version": interaction.version + 1,
-                    "closed_at": command.now,
-                    "close_reason": "resumed",
-                },
-            )
-            event_sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
-                run,
-                phase=RunPhase.ACTIVE,
-                revision=run.revision + 1,
-                current_activation_id=activation.activation_id,
-                pending_interaction_id=None,
-                checkpoint_sequence=rebound.sequence,
-                last_event_sequence=event_sequence,
-                updated_at=command.now,
-            )
-            event = self._event(
-                updated,
-                RunEventKind.ACTIVATION_STARTED,
-                command.now,
-                sequence=event_sequence,
-                activation_id=activation.activation_id,
+            updated, activation, rebound, closed, event = build_resume(
+                run, checkpoint, interaction, command, ordinal
             )
             commit = RunCommit(
                 run=updated,
@@ -760,7 +653,7 @@ class InMemoryLifecycleStore:
                         }
                     ),
                 )
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 current_checkpoint,
                 command.checkpoint,
@@ -768,7 +661,7 @@ class InMemoryLifecycleStore:
                 next_session.snapshot.revision,
                 run.usage,
             )
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 revision=run.revision + 1,
                 checkpoint_sequence=command.checkpoint.sequence,
@@ -796,25 +689,8 @@ class InMemoryLifecycleStore:
             run = self._require_active(command)
             if run.usage.model_steps_reserved >= run.options.limits.max_model_steps:
                 return ModelStepReservationResult(granted=False, commit=self._current_commit(run))
-            usage = reserve_model_step(run.usage)
-            checkpoint = self._require_checkpoint(run.run_id).model_copy(
-                update={"model_steps_reserved": usage.model_steps_reserved}
-            )
-            sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
-                run,
-                revision=run.revision + 1,
-                usage=usage,
-                last_event_sequence=sequence,
-                updated_at=command.now,
-            )
-            event = self._event(
-                updated,
-                RunEventKind.MODEL_STEP_RESERVED,
-                command.now,
-                sequence=sequence,
-                activation_id=command.activation_id,
-                step_index=usage.model_steps_reserved - 1,
+            updated, checkpoint, event = build_reservation(
+                run, self._require_checkpoint(run.run_id), command
             )
             commit = RunCommit(
                 run=updated,
@@ -831,7 +707,7 @@ class InMemoryLifecycleStore:
         command = deepcopy(command)
         with self._lock:
             run = self._require_active(command)
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 usage=add_compaction_usage(run.usage, command.usage),
                 revision=run.revision + 1,
@@ -848,7 +724,7 @@ class InMemoryLifecycleStore:
             session = self._require_history_preconditions(run, command.expected_session_revision)
             checkpoint = self._require_checkpoint(run.run_id)
             validate_context_commit(run, checkpoint, command.checkpoint)
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 checkpoint,
                 command.checkpoint,
@@ -865,7 +741,7 @@ class InMemoryLifecycleStore:
                     update={"context_window": window, "revision": session.snapshot.revision + 1}
                 ),
             )
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 revision=run.revision + 1,
                 checkpoint_sequence=command.checkpoint.sequence,
@@ -896,7 +772,7 @@ class InMemoryLifecycleStore:
                 session_message_count=len(session.snapshot.messages),
                 previous_compaction=session.snapshot.compaction,
             )
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 current_checkpoint,
                 command.checkpoint,
@@ -915,14 +791,14 @@ class InMemoryLifecycleStore:
                 ),
             )
             sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 revision=run.revision + 1,
                 checkpoint_sequence=command.checkpoint.sequence,
                 last_event_sequence=sequence,
                 updated_at=command.now,
             )
-            event = self._event(
+            event = make_event(
                 updated,
                 RunEventKind.CONTEXT_COMPACTED,
                 command.now,
@@ -954,7 +830,7 @@ class InMemoryLifecycleStore:
             session = self._require_history_preconditions(run, command.expected_session_revision)
             current_checkpoint = self._require_checkpoint(run.run_id)
             next_session = self._append_messages(session, command.message_delta)
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 current_checkpoint,
                 command.checkpoint,
@@ -962,29 +838,13 @@ class InMemoryLifecycleStore:
                 next_session.snapshot.revision,
                 command.usage,
             )
-            if command.usage.model_steps_reserved != run.usage.model_steps_reserved:
-                raise IrisRunConflictError("model-step reserved counter 已变化", run_id=run.run_id)
-            if command.usage.model_steps_committed != run.usage.model_steps_committed + 1:
-                raise IrisRunStateError("model-step commit 必须恰好推进一个 committed counter")
-            prepared = self._validate_prepared_calls(run, command.prepared_tool_calls)
-            sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
+            validate_step_usage(run, command.usage)
+            prepared = validate_prepared_calls(
                 run,
-                revision=run.revision + 1,
-                usage=command.usage,
-                assistant_message=command.assistant_message,
-                checkpoint_sequence=command.checkpoint.sequence,
-                last_event_sequence=sequence,
-                updated_at=command.now,
+                command.prepared_tool_calls,
+                lambda identity: (run.run_id, identity) in self._tool_calls,
             )
-            event = self._event(
-                updated,
-                RunEventKind.MODEL_STEP_COMMITTED,
-                command.now,
-                sequence=sequence,
-                activation_id=command.activation_id,
-                step_index=command.usage.model_steps_committed - 1,
-            )
+            updated, event = build_model_step(run, command)
             commit = RunCommit(
                 run=updated,
                 session_revision=next_session.snapshot.revision if command.message_delta else None,
@@ -1005,31 +865,20 @@ class InMemoryLifecycleStore:
         with self._lock:
             run = self._require_active(command)
             tool_call = self._require_tool_call(run.run_id, command.tool_call_id)
-            if tool_call.version != command.expected_tool_version:
-                raise IrisRunConflictError(
-                    "tool call version 已变化", tool_call_id=command.tool_call_id
-                )
-            if tool_call.fingerprint != command.fingerprint:
-                raise IrisRunConflictError(
-                    "tool call fingerprint 不匹配", tool_call_id=command.tool_call_id
-                )
-            if tool_call.phase is not ToolCallPhase.PREPARED:
-                raise IrisRunStateError("只有 prepared tool call 可以 claim")
-            if run.cancellation_requested_at is not None:
-                raise IrisRunStateError("已请求取消的 run 不接受新的 tool call claim")
+            validate_claim(run, tool_call, command)
             claimed = claim_tool_call(
                 tool_call,
                 activation_id=command.activation_id,
                 now=command.now,
             )
             sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 revision=run.revision + 1,
                 last_event_sequence=sequence,
                 updated_at=command.now,
             )
-            event = self._event(
+            event = make_event(
                 updated,
                 RunEventKind.TOOL_CALL_CLAIMED,
                 command.now,
@@ -1055,30 +904,11 @@ class InMemoryLifecycleStore:
             run = self._require_active(command)
             session = self._require_history_preconditions(run, command.expected_session_revision)
             tool_call = self._require_tool_call(run.run_id, command.tool_call_id)
-            if tool_call.version != command.expected_tool_version:
-                raise IrisRunConflictError(
-                    "tool call version 已变化", tool_call_id=command.tool_call_id
-                )
-            if command.result.tool_use_id != tool_call.tool_call_id:
-                raise IrisRunConflictError(
-                    "tool result identity 不匹配", tool_call_id=command.tool_call_id
-                )
-            if command.result.tool_name != tool_call.tool_name:
-                raise IrisRunConflictError(
-                    "tool result name 不匹配", tool_call_id=command.tool_call_id
-                )
-            if (
-                tool_call.phase is ToolCallPhase.PREPARED
-                and not is_preflight_result(command.result)
-                and not self._is_interaction_result(tool_call, command.result)
-            ):
-                raise IrisRunStateError("可能包含副作用的工具结果必须先 claim")
-            if tool_call.phase not in {ToolCallPhase.PREPARED, ToolCallPhase.CLAIMED}:
-                raise IrisRunStateError("当前 tool call phase 不能提交 result")
+            validate_tool_result(tool_call, command, self._interactions.get)
 
             next_session = self._append_messages(session, command.message_delta)
             checkpoint = self._require_checkpoint(run.run_id)
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 checkpoint,
                 command.checkpoint,
@@ -1093,7 +923,7 @@ class InMemoryLifecycleStore:
             )
             usage = commit_tool_usage(run.usage)
             sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 revision=run.revision + 1,
                 usage=usage,
@@ -1101,7 +931,7 @@ class InMemoryLifecycleStore:
                 last_event_sequence=sequence,
                 updated_at=command.now,
             )
-            event = self._event(
+            event = make_event(
                 updated,
                 RunEventKind.TOOL_CALL_COMMITTED,
                 command.now,
@@ -1131,7 +961,7 @@ class InMemoryLifecycleStore:
             session = self._require_history_preconditions(run, command.expected_session_revision)
             checkpoint = self._require_checkpoint(run.run_id)
             next_session = self._append_messages(session, command.message_delta)
-            self._validate_checkpoint_replacement(
+            validate_checkpoint_replacement(
                 run,
                 checkpoint,
                 command.checkpoint,
@@ -1140,35 +970,23 @@ class InMemoryLifecycleStore:
                 command.usage,
             )
             interaction = command.pending_interaction
-            self._validate_pending_interaction(run, interaction)
+            validate_pending_interaction(run, interaction)
             if any(
                 item.run_id == run.run_id
                 and item.status in {InteractionStatus.PENDING, InteractionStatus.RESOLVED}
                 for item in self._interactions.values()
             ):
                 raise IrisRunConflictError("run 已存在 open interaction", run_id=run.run_id)
-            prepared = self._validate_prepared_calls(run, command.prepared_tool_calls)
+            prepared = validate_prepared_calls(
+                run,
+                command.prepared_tool_calls,
+                lambda identity: (run.run_id, identity) in self._tool_calls,
+            )
             interaction_tool = next(
                 (item for item in prepared if item.tool_call_id == interaction.tool_call_id),
                 self._tool_calls.get((run.run_id, interaction.tool_call_id)),
             )
-            if interaction_tool is None or interaction_tool.phase is not ToolCallPhase.PREPARED:
-                raise IrisRunConflictError("interaction 缺少对应 prepared tool call")
-            subject = interaction.request.tool_call
-            if (
-                interaction.tool_call_id != interaction_tool.tool_call_id
-                or interaction.step_index != interaction_tool.step_index
-                or subject.tool_call_id != interaction_tool.tool_call_id
-                or subject.tool_name != interaction_tool.tool_name
-                or subject.arguments != interaction_tool.arguments
-                or subject.fingerprint != interaction_tool.fingerprint
-            ):
-                raise IrisRunConflictError("interaction 与 prepared tool call subject 不匹配")
-            if interaction_tool.interaction_id not in {None, interaction.interaction_id}:
-                raise IrisRunConflictError("prepared tool call 已绑定其他 interaction")
-            bound_interaction_tool = interaction_tool.model_copy(
-                update={"interaction_id": interaction.interaction_id}
-            )
+            bound_interaction_tool = bind_interaction_tool(interaction, interaction_tool)
             activation = self._require_activation(command.activation_id)
             settled = settle_activation(
                 activation,
@@ -1176,7 +994,7 @@ class InMemoryLifecycleStore:
                 ended_at=command.now,
             )
             sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
+            updated = replace_run(
                 run,
                 phase=RunPhase.WAITING,
                 revision=run.revision + 1,
@@ -1188,7 +1006,7 @@ class InMemoryLifecycleStore:
                 last_event_sequence=sequence,
                 updated_at=command.now,
             )
-            event = self._event(
+            event = make_event(
                 updated,
                 RunEventKind.INTERACTION_SUSPENDED,
                 command.now,
@@ -1226,46 +1044,12 @@ class InMemoryLifecycleStore:
             if run.phase is not RunPhase.WAITING:
                 raise IrisRunStateError("只有 waiting run 可以 resolve interaction")
             interaction = self._require_interaction(command.interaction_id)
-            if run.pending_interaction_id != interaction.interaction_id:
-                raise IrisRunConflictError("interaction 已不再属于 run 当前等待")
-            if interaction.request.prompt.kind != command.response.kind:
-                raise IrisRunConflictError("interaction response kind 不匹配")
+            validate_resolution(run, interaction, command)
             if interaction.status is InteractionStatus.RESOLVED:
                 if interaction.response != command.response:
                     raise IrisRunConflictError("interaction 已保存不同 response")
                 return self._current_commit(run, interaction=interaction)
-            self._require_revision(run, command.expected_run_revision)
-            if interaction.version != command.expected_interaction_version:
-                raise IrisRunConflictError("interaction version 已变化")
-            if interaction.status is not InteractionStatus.PENDING:
-                raise IrisRunStateError("只有 pending interaction 可以 resolve")
-            if interaction.expires_at is not None and command.now >= interaction.expires_at:
-                raise IrisRunStateError(
-                    "interaction 已过期", interaction_id=interaction.interaction_id
-                )
-            resolved = interaction.model_copy(
-                deep=True,
-                update={
-                    "status": InteractionStatus.RESOLVED,
-                    "response": command.response,
-                    "version": interaction.version + 1,
-                    "resolved_at": command.now,
-                },
-            )
-            sequence = run.last_event_sequence + 1
-            updated = self._replace_run(
-                run,
-                revision=run.revision + 1,
-                last_event_sequence=sequence,
-                updated_at=command.now,
-            )
-            event = self._event(
-                updated,
-                RunEventKind.INTERACTION_RESOLVED,
-                command.now,
-                sequence=sequence,
-                correlation_id=interaction.interaction_id,
-            )
+            updated, resolved, event = build_resolution(run, interaction, command)
             result = project_result(updated, resolved)
             commit = RunCommit(
                 run=updated,
@@ -1287,11 +1071,7 @@ class InMemoryLifecycleStore:
             run = self._require_run(command.run_id)
             if run.phase is RunPhase.TERMINAL:
                 raise IrisRunStateError("terminal run 不接受 cancellation request")
-            if run.phase is RunPhase.ACTIVE:
-                if command.activation_id != run.current_activation_id:
-                    raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
-            elif command.activation_id is not None:
-                raise IrisRunConflictError("waiting run 不应携带 activation fence")
+            validate_fence(run, command.activation_id)
             if run.cancellation_requested_at is not None:
                 if run.cancellation_reason == command.reason:
                     interaction = (
@@ -1301,25 +1081,9 @@ class InMemoryLifecycleStore:
                     )
                     return self._current_commit(run, interaction=interaction)
                 raise IrisRunConflictError("cancellation 已由其他 command 请求", run_id=run.run_id)
-            self._require_revision(run, command.expected_run_revision)
+            require_revision(run, command.expected_run_revision)
             checkpoint = self._require_checkpoint(run.run_id)
-            sequence = run.last_event_sequence + 1
-            event = self._event(
-                run,
-                RunEventKind.CANCELLATION_REQUESTED,
-                command.now,
-                sequence=sequence,
-                activation_id=command.activation_id,
-                payload={"reason": command.reason},
-            )
-            updated = self._replace_run(
-                run,
-                revision=run.revision + 1,
-                cancellation_requested_at=command.now,
-                cancellation_reason=command.reason,
-                last_event_sequence=sequence,
-                updated_at=command.now,
-            )
+            updated, event = build_cancellation(run, command)
             result = None
             if run.phase is RunPhase.WAITING:
                 result = project_result(
@@ -1336,34 +1100,21 @@ class InMemoryLifecycleStore:
         command = deepcopy(command)
         with self._lock:
             run = self._require_run(command.run_id)
-            self._require_revision(run, command.expected_run_revision)
+            require_revision(run, command.expected_run_revision)
             if run.phase is RunPhase.TERMINAL:
                 raise IrisRunStateError("terminal run 不接受进一步 mutation", run_id=run.run_id)
             self._require_lane(run)
-            if run.phase is RunPhase.ACTIVE:
-                if command.activation_id != run.current_activation_id:
-                    raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
-            elif command.activation_id is not None:
-                raise IrisRunConflictError("waiting run 不应携带 activation fence")
-            if (
-                command.stop_reason
-                in {
-                    RunStopReason.FAILED,
-                    RunStopReason.OUTCOME_UNKNOWN,
-                }
-                and command.error is None
-            ):
-                raise IrisRunStateError("failed/outcome_unknown finish 必须包含 error")
-            if command.stop_reason is RunStopReason.COMPLETED and command.error is not None:
-                raise IrisRunStateError("completed finish 不能包含 error")
+            validate_finish(run, command)
 
             interaction: HumanInteraction | None = None
             if run.phase is RunPhase.WAITING:
                 close_reason = command.interaction_close_reason or command.stop_reason.value
-                interaction = self._close_interaction(run, command.now, close_reason)
+                interaction = closed_interaction(
+                    self._require_interaction(run.pending_interaction_id), command.now, close_reason
+                )
             if run.phase is RunPhase.ACTIVE:
                 activation = self._require_activation(run.current_activation_id)
-                outcome = self._activation_outcome(command.stop_reason)
+                outcome = activation_outcome(command.stop_reason)
                 settled = settle_activation(
                     activation,
                     outcome=outcome,
@@ -1375,10 +1126,7 @@ class InMemoryLifecycleStore:
             checkpoint = self._require_checkpoint(run.run_id)
             closures = self._terminal_tool_closures(run, command.now)
             closure_messages = [message for _, _, message in closures]
-            current_session = self._sessions.get(
-                run.session_id,
-                _empty_session(run.session_id),
-            )
+            current_session = self._session_or_empty(run.session_id)
             updated_session = self._append_messages(current_session, closure_messages)
             updated_checkpoint = (
                 checkpoint.model_copy(
@@ -1393,42 +1141,12 @@ class InMemoryLifecycleStore:
                 for current_call, updated_call, _ in closures
                 if current_call.phase is ToolCallPhase.CLAIMED
             ]
-            sequence = run.last_event_sequence + len(unknown_calls) + 1
-            updated = self._replace_run(
+            updated, events = build_finish(
                 run,
-                phase=RunPhase.TERMINAL,
-                stop_reason=command.stop_reason,
-                terminal_session_message_count=len(updated_session.snapshot.messages),
-                terminal_compaction=updated_session.snapshot.compaction,
-                revision=run.revision + 1,
-                usage=add_model_failure_usage(run.usage, command.model_failure_usage),
-                current_activation_id=None,
-                pending_interaction_id=None,
-                assistant_message=command.assistant_message,
-                error=command.error,
-                last_event_sequence=sequence,
-                updated_at=command.now,
-                finished_at=command.now,
-            )
-            unknown_events = tuple(
-                self._event(
-                    updated,
-                    RunEventKind.TOOL_CALL_OUTCOME_UNKNOWN,
-                    command.now,
-                    sequence=run.last_event_sequence + index,
-                    activation_id=record.claim_activation_id,
-                    step_index=record.step_index,
-                    correlation_id=record.tool_call_id,
-                )
-                for index, record in enumerate(unknown_calls, start=1)
-            )
-            terminal_event = self._event(
-                updated,
-                RunEventKind.RUN_TERMINAL,
-                command.now,
-                sequence=sequence,
-                activation_id=command.activation_id,
-                payload={"stop_reason": command.stop_reason.value},
+                command,
+                unknown_calls,
+                len(updated_session.snapshot.messages),
+                updated_session.snapshot.compaction,
             )
             result = project_result(updated)
             commit = RunCommit(
@@ -1436,7 +1154,7 @@ class InMemoryLifecycleStore:
                 session_revision=updated_session.snapshot.revision if closure_messages else None,
                 checkpoint=updated_checkpoint,
                 interaction=interaction,
-                events=(*unknown_events, terminal_event),
+                events=events,
                 result=result,
             )
             self._runs[run.run_id] = deepcopy(updated)
@@ -1459,99 +1177,35 @@ class InMemoryLifecycleStore:
         command = deepcopy(command)
         with self._lock:
             run = self._require_run(command.run_id)
-            self._require_revision(run, command.expected_run_revision)
-            if run.phase is not RunPhase.ACTIVE:
-                raise IrisRunStateError("只有 active run 可以执行 active recovery")
-            if run.current_activation_id != command.expected_activation_id:
-                raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
+            validate_recovery(run, command)
             checkpoint = self._require_checkpoint(run.run_id)
             if checkpoint.sequence != command.expected_checkpoint_sequence:
                 raise IrisRunConflictError("checkpoint sequence 已变化", run_id=run.run_id)
             activation = self._require_activation(command.expected_activation_id)
-            claimed = [
-                item
+            claimed = any(
+                item.run_id == run.run_id and item.phase is ToolCallPhase.CLAIMED
                 for item in self._tool_calls.values()
-                if item.run_id == run.run_id and item.phase is ToolCallPhase.CLAIMED
-            ]
-            if command.recovery_disposition is RecoveryDisposition.RESUME and claimed:
-                raise IrisRunRecoveryError(
-                    "safe recovery 不能重放 unresolved durable claim", run_id=run.run_id
-                )
-            if command.recovery_disposition is RecoveryDisposition.OUTCOME_UNKNOWN and not claimed:
-                raise IrisRunRecoveryError(
-                    "outcome_unknown recovery 缺少 unresolved durable claim", run_id=run.run_id
-                )
-            abandoned_outcome = (
-                ActivationOutcome.OUTCOME_UNKNOWN
-                if command.recovery_disposition is RecoveryDisposition.OUTCOME_UNKNOWN
-                else ActivationOutcome.RECOVERED
             )
-            abandoned = abandon_activation(
-                activation,
-                outcome=abandoned_outcome,
-                ended_at=command.now,
-            )
-            first_sequence = run.last_event_sequence + 1
-            abandoned_event = self._event(
-                run,
-                RunEventKind.ACTIVATION_ABANDONED,
-                command.now,
-                sequence=first_sequence,
-                activation_id=activation.activation_id,
-            )
-            terminal_closures = (
-                self._terminal_tool_closures(run, command.now)
-                if command.recovery_disposition is RecoveryDisposition.FINALIZE
-                else []
-            )
-            closure_messages = [message for _, _, message in terminal_closures]
-            terminal_message_count = (
-                len(self._sessions[run.session_id].snapshot.messages) + len(closure_messages)
-                if command.recovery_disposition is RecoveryDisposition.FINALIZE
-                else None
-            )
+            abandoned, abandoned_event = build_abandonment(run, activation, command, claimed)
             updated_session: _MemorySession | None = None
             terminal_checkpoint = checkpoint
-            if closure_messages:
-                current_session = self._sessions.get(
-                    run.session_id,
-                    _empty_session(run.session_id),
-                )
-                updated_session = self._append_messages(current_session, closure_messages)
-                terminal_checkpoint = checkpoint.model_copy(
-                    deep=True,
-                    update={"session_revision": updated_session.snapshot.revision},
-                )
             if command.recovery_disposition is RecoveryDisposition.FINALIZE:
-                if claimed:
-                    raise IrisRunRecoveryError(
-                        "outcome-ready recovery 不能忽略 unresolved durable claim",
-                        run_id=run.run_id,
+                session = self._sessions[run.session_id]
+                closures = self._terminal_tool_closures(run, command.now)
+                closure_messages = [message for _, _, message in closures]
+                if closure_messages:
+                    updated_session = self._append_messages(session, closure_messages)
+                    terminal_checkpoint = checkpoint.model_copy(
+                        deep=True,
+                        update={"session_revision": updated_session.snapshot.revision},
                     )
-                if checkpoint.resumability is not CheckpointResumability.OUTCOME_READY:
-                    raise IrisRunRecoveryError(
-                        "finalize recovery 需要 outcome-ready checkpoint",
-                        run_id=run.run_id,
-                    )
-                terminal_sequence = first_sequence + 1
-                updated = self._replace_run(
+                updated, terminal_event = finalize_recovery(
                     run,
-                    phase=RunPhase.TERMINAL,
-                    stop_reason=RunStopReason.COMPLETED,
-                    terminal_session_message_count=terminal_message_count,
-                    terminal_compaction=self._sessions[run.session_id].snapshot.compaction,
-                    revision=run.revision + 1,
-                    current_activation_id=None,
-                    last_event_sequence=terminal_sequence,
-                    updated_at=command.now,
-                    finished_at=command.now,
-                )
-                terminal_event = self._event(
-                    updated,
-                    RunEventKind.RUN_TERMINAL,
-                    command.now,
-                    sequence=terminal_sequence,
-                    payload={"stop_reason": RunStopReason.COMPLETED.value},
+                    checkpoint,
+                    command,
+                    claimed,
+                    len(session.snapshot.messages) + len(closure_messages),
+                    session.snapshot.compaction,
                 )
                 events = (abandoned_event, terminal_event)
                 result = project_result(updated)
@@ -1580,43 +1234,10 @@ class InMemoryLifecycleStore:
                     ),
                     default=0,
                 )
-                activation_next = ActivationRecord(
-                    activation_id=new_activation_id,
-                    run_id=run.run_id,
-                    ordinal=ordinal,
-                    kind=ActivationKind.RECOVER,
-                    status=ActivationStatus.ACTIVE,
-                    started_at=command.now,
-                )
-                rebound = checkpoint.model_copy(
-                    update={
-                        "sequence": checkpoint.sequence + 1,
-                        "activation_id": activation_next.activation_id,
-                        "resumability": (
-                            CheckpointResumability.BLOCKED_UNKNOWN
-                            if command.recovery_disposition is RecoveryDisposition.OUTCOME_UNKNOWN
-                            else CheckpointResumability.SAFE
-                        ),
-                    }
-                )
-                start_sequence = first_sequence + 1
-                updated = self._replace_run(
-                    run,
-                    revision=run.revision + 1,
-                    current_activation_id=activation_next.activation_id,
-                    checkpoint_sequence=rebound.sequence,
-                    last_event_sequence=start_sequence,
-                    updated_at=command.now,
-                )
-                start_event = self._event(
-                    updated,
-                    RunEventKind.ACTIVATION_STARTED,
-                    command.now,
-                    sequence=start_sequence,
-                    activation_id=activation_next.activation_id,
+                updated, activation_next, rebound, start_event = restart_recovery(
+                    run, checkpoint, command, new_activation_id, ordinal
                 )
                 events = (abandoned_event, start_event)
-                result = None
                 commit = RunCommit(run=updated, checkpoint=rebound, events=events)
                 self._activations[activation_next.activation_id] = deepcopy(activation_next)
                 self._checkpoints[run.run_id] = deepcopy(rebound)
@@ -1654,7 +1275,7 @@ class InMemoryLifecycleStore:
     def load_session(self, session_id: str) -> SessionSnapshot:
         """返回 session snapshot；缺失 session 表示 revision 0 的空历史。"""
         with self._lock:
-            return deepcopy(self._sessions.get(session_id, _empty_session(session_id)).snapshot)
+            return deepcopy(self._session_or_empty(session_id).snapshot)
 
     def load_session_header(self, session_id: str) -> SessionHeader:
         """只复制输入准备需要的窗口，不遍历原文或发现状态。"""
@@ -1735,7 +1356,7 @@ class InMemoryLifecycleStore:
             latest: dict[str, RunRecord] = {}
             for run in self._runs.values():
                 prior = latest.get(run.session_id)
-                if prior is None or (run.created_at, run.run_id) > (prior.created_at, prior.run_id):
+                if prior is None or _run_key(run) > _run_key(prior):
                     latest[run.session_id] = run
             rows: list[SessionSummary] = []
             for session_id, session in self._sessions.items():
@@ -1783,12 +1404,9 @@ class InMemoryLifecycleStore:
                     run
                     for run in self._runs.values()
                     if run.session_id == session_id
-                    and (
-                        after is None
-                        or (run.created_at, run.run_id) > (after.created_at, after.run_id)
-                    )
+                    and (after is None or _run_key(run) > _run_key(after))
                 ),
-                key=lambda run: (run.created_at, run.run_id),
+                key=_run_key,
             )
             return run_page([snapshot_run(deepcopy(run)) for run in records[: limit + 1]], limit)
 
@@ -1804,7 +1422,7 @@ class InMemoryLifecycleStore:
                 if link.parent_run_id != parent_run_id:
                     continue
                 run = self._runs[link.child_run_id]
-                if after is None or (run.created_at, run.run_id) > (after.created_at, after.run_id):
+                if after is None or _run_key(run) > _run_key(after):
                     rows.append(
                         ChildRunSummary(
                             snapshot_run(deepcopy(run)),
@@ -1813,7 +1431,7 @@ class InMemoryLifecycleStore:
                             link.agent_selector,
                         )
                     )
-            rows.sort(key=lambda item: (item.run.created_at, item.run.run_id))
+            rows.sort(key=lambda item: _run_key(item.run))
             return child_run_page(rows[: limit + 1], limit)
 
     def load_run_message_slice(
@@ -1826,16 +1444,8 @@ class InMemoryLifecycleStore:
             start, end = run_message_slice_bounds(
                 run, session_message_count=len(messages), after_count=after_count, limit=limit
             )
-            return RunMessageSlice(
-                source_id=self.source_id,
-                run_id=run.run_id,
-                session_id=run.session_id,
-                initial_message_count=run.initial_session_message_count,
-                start_message_count=start,
-                end_message_count=end,
-                terminal_message_count=run.terminal_session_message_count,
-                outcome=run.stop_reason,
-                messages=tuple(deepcopy(messages[start:end])),
+            return build_message_slice(
+                self.source_id, run, start, end, deepcopy(messages[start:end])
             )
 
     def list_fork_points(
@@ -1866,12 +1476,9 @@ class InMemoryLifecycleStore:
                     if run.session_id == session_id
                     and run.phase is RunPhase.TERMINAL
                     and run.run_id not in child_run_ids
-                    and (
-                        after is None
-                        or (run.created_at, run.run_id) > (after.created_at, after.run_id)
-                    )
+                    and (after is None or _run_key(run) > _run_key(after))
                 ),
-                key=lambda run: (run.created_at, run.run_id),
+                key=_run_key,
             )
             return build_fork_point_page(
                 [project_fork_point(run) for run in runs[: limit + 1]], limit=limit
@@ -1986,12 +1593,7 @@ class InMemoryLifecycleStore:
         limit: int | None = None,
     ) -> list[RunEvent]:
         """按 sequence 返回游标后的 durable events，可限制返回条数。"""
-        if after_sequence < 0:
-            raise IrisRunStateError("after_sequence 不能小于 0", after_sequence=after_sequence)
-        if limit is not None and (
-            isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
-        ):
-            raise IrisRunStateError("limit 必须是正整数", limit=limit)
+        validate_event_cursor(after_sequence, limit)
         with self._lock:
             if run_id not in self._runs:
                 raise IrisRunNotFoundError("run 不存在", run_id=run_id)
@@ -2037,22 +1639,9 @@ class InMemoryLifecycleStore:
             self._tool_call_ids_by_run.setdefault(record.run_id, []).append(record.tool_call_id)
         self._tool_calls[key] = deepcopy(record)
 
-    @staticmethod
-    def _require_revision(run: RunRecord, expected: int) -> None:
-        if run.revision != expected:
-            raise IrisRunConflictError(
-                "run revision 已变化", run_id=run.run_id, expected=expected, actual=run.revision
-            )
-
     def _require_active(self, command: _ActiveCommand) -> RunRecord:
         run = self._require_run(command.run_id)
-        self._require_revision(run, command.expected_run_revision)
-        if run.phase is RunPhase.TERMINAL:
-            raise IrisRunStateError("terminal run 不接受进一步 mutation", run_id=run.run_id)
-        if run.phase is not RunPhase.ACTIVE:
-            raise IrisRunStateError("command 要求 active run", run_id=run.run_id)
-        if run.current_activation_id != command.activation_id:
-            raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
+        validate_active(run, command)
         self._require_lane(run)
         return run
 
@@ -2060,19 +1649,19 @@ class InMemoryLifecycleStore:
         if self._lanes.get(run.session_id) != run.run_id:
             raise IrisRunConflictError("session lane owner 已变化", run_id=run.run_id)
 
+    def _session_or_empty(self, session_id: str) -> _MemorySession:
+        """仅在会话缺失时构造空快照。"""
+        return self._sessions.get(session_id) or _empty_session(session_id)
+
     def _require_history_preconditions(
         self,
         run: RunRecord,
         expected_session_revision: int,
     ) -> _MemorySession:
-        session = self._sessions.get(run.session_id, _empty_session(run.session_id))
-        if session.snapshot.revision != expected_session_revision:
-            raise IrisRunConflictError(
-                "session revision 已变化",
-                session_id=run.session_id,
-                expected=expected_session_revision,
-                actual=session.snapshot.revision,
-            )
+        session = self._session_or_empty(run.session_id)
+        validate_session_revision(
+            run.session_id, session.snapshot.revision, expected_session_revision
+        )
         return session
 
     @staticmethod
@@ -2093,109 +1682,6 @@ class InMemoryLifecycleStore:
             ),
         )
 
-    @staticmethod
-    def _replace_run(run: RunRecord, **changes: Any) -> RunRecord:
-        return replace_run(run, **changes)
-
-    @staticmethod
-    def _event(
-        run: RunRecord,
-        kind: RunEventKind,
-        occurred_at: datetime,
-        *,
-        sequence: int,
-        activation_id: str | None = None,
-        step_index: int | None = None,
-        correlation_id: str | None = None,
-        payload: dict[str, Any] | None = None,
-    ) -> RunEvent:
-        return RunEvent(
-            run_id=run.run_id,
-            session_id=run.session_id,
-            sequence=sequence,
-            kind=kind,
-            occurred_at=occurred_at,
-            activation_id=activation_id,
-            step_index=step_index,
-            correlation_id=correlation_id,
-            payload={} if payload is None else payload,
-        )
-
-    @staticmethod
-    def _validate_checkpoint_replacement(
-        run: RunRecord,
-        current: RunCheckpoint,
-        replacement: RunCheckpoint,
-        activation_id: str,
-        session_revision: int,
-        usage: RunUsage,
-    ) -> None:
-        if replacement.run_id != run.run_id:
-            raise IrisRunConflictError("checkpoint run identity 不匹配")
-        if replacement.sequence != current.sequence + 1:
-            raise IrisRunConflictError("checkpoint sequence 必须恰好推进一次")
-        if replacement.activation_id != activation_id:
-            raise IrisRunConflictError("checkpoint activation fence 不匹配")
-        if replacement.session_revision != session_revision:
-            raise IrisRunConflictError("checkpoint session revision 不匹配")
-        if replacement.model_steps_reserved != usage.model_steps_reserved:
-            raise IrisRunConflictError("checkpoint reserved counter 不匹配")
-        if replacement.model_steps_committed != usage.model_steps_committed:
-            raise IrisRunConflictError("checkpoint committed counter 不匹配")
-
-    def _validate_prepared_calls(
-        self,
-        run: RunRecord,
-        calls: list[RunToolCallRecord],
-    ) -> list[RunToolCallRecord]:
-        identities: set[str] = set()
-        result: list[RunToolCallRecord] = []
-        for tool_call in calls:
-            if tool_call.run_id != run.run_id or tool_call.phase is not ToolCallPhase.PREPARED:
-                raise IrisRunStateError("prepared tool call 的 run/phase 不一致")
-            if (
-                tool_call.tool_call_id in identities
-                or (
-                    run.run_id,
-                    tool_call.tool_call_id,
-                )
-                in self._tool_calls
-            ):
-                raise IrisRunConflictError(
-                    "tool_call_id 已存在", tool_call_id=tool_call.tool_call_id
-                )
-            identities.add(tool_call.tool_call_id)
-            result.append(deepcopy(tool_call))
-        return result
-
-    @staticmethod
-    def _validate_pending_interaction(run: RunRecord, interaction: HumanInteraction) -> None:
-        if interaction.run_id != run.run_id or interaction.session_id != run.session_id:
-            raise IrisRunConflictError("interaction run/session identity 不匹配")
-        if interaction.status is not InteractionStatus.PENDING:
-            raise IrisRunStateError("suspend command 必须包含 pending interaction")
-        if interaction.response is not None:
-            raise IrisRunStateError("pending interaction 不能包含 response")
-
-    def _close_interaction(
-        self,
-        run: RunRecord,
-        now: datetime,
-        reason: str,
-    ) -> HumanInteraction:
-        interaction = self._require_interaction(run.pending_interaction_id)
-        if interaction.status not in {InteractionStatus.PENDING, InteractionStatus.RESOLVED}:
-            raise IrisRunStateError("run 当前 interaction 已关闭")
-        return interaction.model_copy(
-            deep=True,
-            update={
-                "status": InteractionStatus.CLOSED,
-                "version": interaction.version + 1,
-                "closed_at": now,
-                "close_reason": reason,
-            },
-        )
-
     def _terminal_tool_closures(
         self,
         run: RunRecord,
@@ -2212,62 +1698,6 @@ class InMemoryLifecycleStore:
             key=lambda record: (record.step_index, record.ordinal),
         )
         return [(record, *build_terminal_tool_closure(record, now=now)) for record in records]
-
-    @staticmethod
-    def _activation_outcome(stop_reason: RunStopReason) -> ActivationOutcome:
-        return {
-            RunStopReason.COMPLETED: ActivationOutcome.COMPLETED,
-            RunStopReason.CANCELLED: ActivationOutcome.CANCELLED,
-            RunStopReason.OUTCOME_UNKNOWN: ActivationOutcome.OUTCOME_UNKNOWN,
-        }.get(stop_reason, ActivationOutcome.FAILED)
-
-    def _is_interaction_result(
-        self,
-        tool_call: RunToolCallRecord,
-        result: ToolResult,
-    ) -> bool:
-        if tool_call.interaction_id is None:
-            return False
-        interaction = self._interactions.get(tool_call.interaction_id)
-        if (
-            interaction is None
-            or interaction.status is not InteractionStatus.CLOSED
-            or interaction.response is None
-            or interaction.close_reason != "resumed"
-        ):
-            return False
-        response = interaction.response
-        subject = interaction.request.tool_call
-        if (
-            interaction.run_id != tool_call.run_id
-            or interaction.tool_call_id != tool_call.tool_call_id
-            or interaction.step_index != tool_call.step_index
-            or subject.tool_call_id != tool_call.tool_call_id
-            or subject.tool_name != tool_call.tool_name
-            or subject.arguments != tool_call.arguments
-            or subject.fingerprint != tool_call.fingerprint
-        ):
-            return False
-        if isinstance(response, QuestionInteractionResponse):
-            expected = ToolResult(
-                tool_use_id=subject.tool_call_id,
-                tool_name=subject.tool_name,
-                content=[TextBlock(text=response.answer)],
-                data={"answer": response.answer},
-            )
-            return result == expected
-        if not isinstance(response, PermissionInteractionResponse) or response.decision != "reject":
-            return False
-        expected = ToolResult(
-            tool_use_id=subject.tool_call_id,
-            tool_name=subject.tool_name,
-            is_error=True,
-            error=ToolErrorInfo(
-                code="USER_REJECTED",
-                message="用户拒绝了工具调用",
-            ),
-        )
-        return result == expected
 
     def _current_commit(
         self,

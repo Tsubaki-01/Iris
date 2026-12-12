@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -25,8 +25,9 @@ from ..exceptions import (
 from ..sandbox import DockerConfig
 from ..sandbox.docker import CONTROL_SECONDS, DockerSandbox
 from ..sandbox.snapshot import DockerSnapshot
-from ._output import OutputBuffer
+from ._output import OutputBuffer, build_command_outcome
 from ._python import PYTHON_LOADER_SOURCE
+from ._tasks import observe_completion, wait_for_close
 from .models import (
     CommandMode,
     CommandOutcome,
@@ -79,12 +80,6 @@ class _Call:
     stdin_path: str | None = None
 
 
-def _observe_completion(task: asyncio.Task[Any]) -> None:
-    """停止由服务拥有，即使调用方退出也收取其完成异常。"""
-    if not task.cancelled():
-        task.exception()
-
-
 class _DockerStopOperation:
     """固定本轮调用集合；物理停止不等待调用 body 自己结束。"""
 
@@ -97,7 +92,7 @@ class _DockerStopOperation:
         self.mark_cancelled(scope)
         self._stopped = asyncio.create_task(self._stop())
         self._drained = asyncio.create_task(self._drain())
-        self._drained.add_done_callback(_observe_completion)
+        self._drained.add_done_callback(observe_completion)
 
     def mark_cancelled(self, scope: CommandScope) -> None:
         """同 session 发起停止的调用与其他 session 的连带中断分开。"""
@@ -111,7 +106,7 @@ class _DockerStopOperation:
             if self._stopped.done() and self._stopped.exception() is not None:
                 self._stopped = asyncio.create_task(self._stop())
             self._drained = asyncio.create_task(self._drain())
-            self._drained.add_done_callback(_observe_completion)
+            self._drained.add_done_callback(observe_completion)
 
     async def _stop(self) -> CommandStopReceipt:
         await self.service._physical_stop()
@@ -262,7 +257,7 @@ class DockerCommandService:
             raise IrisCommandError("Docker 执行服务正在关闭", started=False)
         if self._prepare_task is None:
             self._prepare_task = asyncio.create_task(self._prepare())
-            self._prepare_task.add_done_callback(_observe_completion)
+            self._prepare_task.add_done_callback(observe_completion)
         await asyncio.shield(self._prepare_task)
 
     async def _prepare(self) -> None:
@@ -319,13 +314,7 @@ class DockerCommandService:
             self._close_task.done() and self._close_task.exception() is not None
         ):
             self._close_task = asyncio.create_task(self._close())
-        while True:
-            try:
-                await asyncio.shield(self._close_task)
-                return
-            except asyncio.CancelledError:
-                if self._close_task.done():
-                    return self._close_task.result()
+        await wait_for_close(self._close_task)
 
     async def _close(self) -> None:
         if self._prepare_task is not None:
@@ -451,7 +440,13 @@ class DockerCommandService:
             return self._call_outcome(call, started, receipt)
         except asyncio.CancelledError:
             # execute 只取消尚未准入的 body；此时没有用户 exec 或待收回控制操作。
-            return self._outcome(call.request, CommandStatus.CANCELLED, started)
+            return build_command_outcome(
+                CommandMode.DOCKER,
+                self._workspace_root,
+                call.request,
+                CommandStatus.CANCELLED,
+                started,
+            )
         except (
             *self._sandbox.driver_errors,
             ValidationError,
@@ -588,30 +583,15 @@ class DockerCommandService:
                 CommandStatus.CANCELLED if call.cancelled else CommandStatus.ENVIRONMENT_INTERRUPTED
             )
             exit_code = None
-        return self._outcome(
-            call.request, status, started, output=call.output, exit_code=exit_code, receipt=receipt
-        )
-
-    def _outcome(
-        self,
-        request: CommandRequest,
-        status: CommandStatus,
-        started: float,
-        *,
-        output: OutputBuffer | None = None,
-        exit_code: int | None = None,
-        receipt: CommandStopReceipt | None = None,
-    ) -> CommandOutcome:
-        return CommandOutcome(
-            mode=CommandMode.DOCKER,
-            status=status,
+        return build_command_outcome(
+            CommandMode.DOCKER,
+            self._workspace_root,
+            call.request,
+            status,
+            started,
+            output=call.output,
             exit_code=exit_code,
-            stdout="" if output is None else output.stdout,
-            stderr="" if output is None else output.stderr,
-            output_stats=(output or OutputBuffer()).stats,
-            duration_seconds=asyncio.get_running_loop().time() - started,
-            cwd=request.cwd.relative_to(self._workspace_root).as_posix(),
-            stop_receipt=receipt,
+            receipt=receipt,
         )
 
 

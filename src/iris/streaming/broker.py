@@ -53,7 +53,6 @@ class _PendingDelivery:
     """Subscription 内保留顺序的 data/control item。"""
 
     item: LiveStreamItem
-    critical: bool
     coalescing_key: tuple[str, ...] | None = None
 
 
@@ -109,7 +108,7 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
                 if isinstance(delivery.item, LiveEnvelope):
                     self._data_count -= 1
                     self._last_delivered_sequence = delivery.item.live_sequence
-                if not self._replay and not self._pending:
+                if not self._pending:
                     self._ready.clear()
                 if isinstance(delivery.item, SubscriptionTerminal):
                     self._closed = True
@@ -160,7 +159,6 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
         self._pending.append(
             _PendingDelivery(
                 item=stored.envelope,
-                critical=stored.critical,
                 coalescing_key=stored.coalescing_key,
             )
         )
@@ -174,7 +172,6 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
                 self._pending.append(
                     _PendingDelivery(
                         item=stored.envelope,
-                        critical=False,
                         coalescing_key=stored.coalescing_key,
                     )
                 )
@@ -212,7 +209,6 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
                     requested_cursor=cursor,
                     current_epoch=self._broker._epoch,
                 ),
-                critical=True,
             )
         )
         self._pending.append(
@@ -221,7 +217,6 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
                     reason="slow_consumer",
                     message="Live subscription 因消费过慢已关闭，请执行 durable sync",
                 ),
-                critical=True,
             )
         )
         self._accepting = False
@@ -240,7 +235,6 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
                     requested_cursor=cursor,
                     current_epoch=self._broker._epoch,
                 ),
-                critical=True,
             )
         )
         self._ready.set()
@@ -255,7 +249,6 @@ class LiveSubscription(AsyncIterator[LiveStreamItem]):
                     reason="broker_closed",
                     message="Live stream broker 已关闭",
                 ),
-                critical=True,
             )
         )
         self._ready.set()
@@ -338,8 +331,7 @@ class LiveStreamBroker(LivePublisher):
         )
         if cursor is not None:
             self._prepare_replay(subscription, key, cursor, high_water)
-        if subscription._accepting:
-            self._subscriptions.add(subscription)
+        self._subscriptions.add(subscription)
         return subscription
 
     def current_epoch(self) -> str:

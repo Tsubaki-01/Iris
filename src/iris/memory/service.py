@@ -243,17 +243,22 @@ class MemoryService:
         """在一次 IO 内读取生成状态。"""
         return await self.run_async_io(lambda: self.generation_state(namespace, scope=scope))
 
-    async def flush(
-        self, namespace: str, *, scope: MemoryMaintenanceScope | None = None
-    ) -> GenerationResult:
-        """从已捕获经历提炼一批观察；正式知识在 dreaming 后才可读取。"""
+    async def _adopt_prompts(self, boundary: str) -> PromptSnapshot:
+        """在实际采用时固定一次提示快照并记录其来源。"""
         prompts = await self.run_async_io(lambda: snapshot_memory_prompts(self.prompt_source))
         record_source_adoption(
             owner_kind="memory",
             source_kind="prompt_snapshot",
-            boundary="memory_flush",
+            boundary=boundary,
             documents=prompts.source_documents(),
         )
+        return prompts
+
+    async def flush(
+        self, namespace: str, *, scope: MemoryMaintenanceScope | None = None
+    ) -> GenerationResult:
+        """从已捕获经历提炼一批观察；正式知识在 dreaming 后才可读取。"""
+        prompts = await self._adopt_prompts("memory_flush")
         return await flush(self, namespace, prompt_snapshot=prompts, scope=scope)
 
     async def dream(
@@ -264,13 +269,7 @@ class MemoryService:
         scope: MemoryMaintenanceScope | None = None,
     ) -> GenerationResult:
         """将一批观察和显式修改原子整理到正式知识，不隐式执行 flush。"""
-        prompts = await self.run_async_io(lambda: snapshot_memory_prompts(self.prompt_source))
-        record_source_adoption(
-            owner_kind="memory",
-            source_kind="prompt_snapshot",
-            boundary="memory_dream",
-            documents=prompts.source_documents(),
-        )
+        prompts = await self._adopt_prompts("memory_dream")
         return await dream(
             self, namespace, prompt_snapshot=prompts, retry_blocked=retry_blocked, scope=scope
         )
@@ -324,29 +323,18 @@ class MemoryService:
             )
         )
         state = await self.ageneration_state(namespace, scope=scope)
-        prompts = await self.run_async_io(lambda: snapshot_memory_prompts(self.prompt_source))
-        record_source_adoption(
-            owner_kind="memory",
-            source_kind="prompt_snapshot",
-            boundary="memory_cycle",
-            documents=prompts.source_documents(),
-        )
-        if state.pending_observations or state.pending_changes:
-            result = await dream(self, namespace, prompt_snapshot=prompts, scope=scope)
-            results.append(result)
-            if result.status in {"failed", "cancelled", "conflict"}:
-                return
-        elif state.pending_episodes:
+        prompts = await self._adopt_prompts("memory_cycle")
+        if not (state.pending_observations or state.pending_changes) and state.pending_episodes:
             result = await flush(self, namespace, prompt_snapshot=prompts, scope=scope)
             results.append(result)
             if result.status in {"failed", "cancelled", "conflict"}:
                 return
             state = await self.ageneration_state(namespace, scope=scope)
-            if state.pending_observations or state.pending_changes:
-                result = await dream(self, namespace, prompt_snapshot=prompts, scope=scope)
-                results.append(result)
-                if result.status in {"failed", "cancelled", "conflict"}:
-                    return
+        if state.pending_observations or state.pending_changes:
+            result = await dream(self, namespace, prompt_snapshot=prompts, scope=scope)
+            results.append(result)
+            if result.status in {"failed", "cancelled", "conflict"}:
+                return
         state = await self.ageneration_state(namespace, scope=scope)
         if self.mirror is not None:
             if state.projection_revision != state.item_revision:
@@ -794,13 +782,7 @@ class MemoryService:
 
     async def refresh_overview(self, namespace: str) -> MemoryOverviewGenerationResult:
         """显式生成和发布概览，保留旧完整产物及实际模型用量。"""
-        prompts = await self.run_async_io(lambda: snapshot_memory_prompts(self.prompt_source))
-        record_source_adoption(
-            owner_kind="memory",
-            source_kind="prompt_snapshot",
-            boundary="memory_overview",
-            documents=prompts.source_documents(),
-        )
+        prompts = await self._adopt_prompts("memory_overview")
         overview, _ = await self._refresh_overview(namespace, prompts)
         return overview
 

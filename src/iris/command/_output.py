@@ -1,6 +1,17 @@
 """Native 与 Docker 共用的有限输出保留，不阻止继续排空管道。"""
 
-from .models import CommandOutputStats, OutputTruncationReason
+import asyncio
+from pathlib import Path
+
+from .models import (
+    CommandMode,
+    CommandOutcome,
+    CommandOutputStats,
+    CommandRequest,
+    CommandStatus,
+    CommandStopReceipt,
+    OutputTruncationReason,
+)
 
 
 class _StreamBuffer:
@@ -86,3 +97,29 @@ class OutputBuffer:
     def stderr(self) -> str:
         """以 UTF-8 replacement 解码已经保留的标准错误。"""
         return self._stderr.text
+
+
+def build_command_outcome(
+    mode: CommandMode,
+    workspace_root: Path,
+    request: CommandRequest,
+    status: CommandStatus,
+    started: float,
+    *,
+    exit_code: int | None = None,
+    output: OutputBuffer | None = None,
+    stderr: str = "",
+    receipt: CommandStopReceipt | None = None,
+) -> CommandOutcome:
+    """将后端已判定的命令状态和输出投影为统一结果。"""
+    return CommandOutcome(
+        mode=mode,
+        status=status,
+        exit_code=exit_code,
+        stdout="" if output is None else output.stdout,
+        stderr=stderr if output is None else output.stderr,
+        output_stats=(output or OutputBuffer()).stats,
+        duration_seconds=asyncio.get_running_loop().time() - started,
+        cwd=request.cwd.relative_to(workspace_root).as_posix(),
+        stop_receipt=receipt,
+    )

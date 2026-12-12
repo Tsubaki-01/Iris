@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import floor
-from pathlib import Path
 from typing import Any, cast
 
 from opentelemetry import trace
@@ -54,6 +54,7 @@ from ..message import (
     ModelResponseCancelled,
     ModelResponseCompleted,
     ModelResponseFailed,
+    ModelStreamEvent,
     ModelUsageUpdated,
     Msg,
     ToolUseBlock,
@@ -112,11 +113,12 @@ from .models import (
     RuntimeApprovedToolCall,
     RuntimeCursor,
 )
-from .steering import RuntimeSteeringPort
+from .steering import RuntimeSteeringPort, SteeringInput
 from .streaming import (
     RuntimeEventSink,
+    RuntimeStreamEvent,
     _LiveToolEffectGuard,
-    _runtime_stream_event,
+    _RuntimeStreamEventKind,
 )
 from .tool_bridge import ToolBridge
 
@@ -282,12 +284,7 @@ class AgentRuntime:
                         assistant_message=cast(Msg, cursor.assistant_message),
                         commits=commits,
                         interaction_projection=interaction_projection,
-                        session_id=activation.session_id,
-                        run_id=activation.run_id,
-                        agent_id=self.environment.agent_config.name,
-                        workspace_root=self.environment.workspace_root,
-                        permission_mode=self.environment.agent_config.permissions.writes,
-                        metadata={"activation_id": activation.activation_id},
+                        activation=activation,
                         visible_tool_names=cursor.visible_tool_names,
                         cancellation=cancellation,
                     )
@@ -356,25 +353,14 @@ class AgentRuntime:
                 subagent_call: SubagentParentCall | None = None
                 tool_timed_out = False
                 execution_control = ToolExecutionControlSlot()
-                if projected_result is not None:
-                    result = projected_result
+                ready_result = (
+                    projected_result if projected_result is not None else prepared.preflight_result
+                )
+                if ready_result is not None:
+                    result = ready_result
                     self._record_tool_decision(
                         prepared,
-                        "interaction",
-                        code=result.error.code if result.error is not None else None,
-                    )
-                    claim = None
-                    tool_call = build_runtime_tool_call(
-                        activation=activation,
-                        cursor=cursor,
-                        prepared=prepared,
-                        workspace_root=self.environment.workspace_root,
-                    )
-                elif prepared.preflight_result is not None:
-                    result = prepared.preflight_result
-                    self._record_tool_decision(
-                        prepared,
-                        "preflight",
+                        "interaction" if projected_result is not None else "preflight",
                         code=result.error.code if result.error is not None else None,
                     )
                     claim = None
@@ -387,18 +373,15 @@ class AgentRuntime:
                 elif isinstance(prepared.tool, SubagentTool):
                     call = SubagentParentCall(activation.run_id, prepared.tool_use.id)
                     linked = commits.load_subagent_link(tool_call_id=prepared.tool_use.id)
-                    if stream_sink is not None and linked is None:
-                        stream_sink.emit(
-                            _runtime_stream_event(
-                                "tool.started",
-                                run_id=activation.run_id,
-                                session_id=activation.session_id,
-                                activation_id=activation.activation_id,
-                                step_index=cursor.step_index,
-                                tool_call_id=prepared.tool_use.id,
-                                tool_name=prepared.tool_use.name,
-                                tool_ordinal=cursor.next_tool_index + 1,
-                            )
+                    if linked is None:
+                        _emit_step_event(
+                            stream_sink,
+                            activation,
+                            cursor.step_index,
+                            "tool.started",
+                            tool_call_id=prepared.tool_use.id,
+                            tool_name=prepared.tool_use.name,
+                            tool_ordinal=cursor.next_tool_index + 1,
                         )
                     outcome = await self.environment.tool_bridge.execute_subagent_prepared(
                         prepared,
@@ -414,19 +397,14 @@ class AgentRuntime:
                         else None,
                         linked_continuation=linked is not None,
                     )
-                    if _activation_cancelled(commits, cancellation):
+                    cancelled = _activation_cancelled(commits, cancellation)
+                    if cancelled or _deadline_expired(commits):
                         return RuntimeActivationResult(
-                            outcome=RuntimeActivationOutcome.CANCELLED,
-                            cursor=cursor,
-                            assistant_message=cursor.assistant_message,
-                            stop_receipt=self._stop_receipt(
-                                activation.run_id, prepared.tool_use.id
+                            outcome=(
+                                RuntimeActivationOutcome.CANCELLED
+                                if cancelled
+                                else RuntimeActivationOutcome.DEADLINE_EXCEEDED
                             ),
-                            stop_call_id=prepared.tool_use.id,
-                        )
-                    if _deadline_expired(commits):
-                        return RuntimeActivationResult(
-                            outcome=RuntimeActivationOutcome.DEADLINE_EXCEEDED,
                             cursor=cursor,
                             assistant_message=cursor.assistant_message,
                             stop_receipt=self._stop_receipt(
@@ -630,12 +608,7 @@ class AgentRuntime:
         *,
         assistant_message: Msg,
         commits: RuntimeCommitPort,
-        session_id: str,
-        run_id: str,
-        agent_id: str,
-        workspace_root: Path,
-        permission_mode: str,
-        metadata: Mapping[str, Any] | None,
+        activation: RuntimeActivationInput,
         visible_tool_names: tuple[str, ...],
         cancellation: CancellationSignal,
         interaction_projection: ToolResult | RuntimeApprovedToolCall | None = None,
@@ -667,12 +640,12 @@ class AgentRuntime:
             )
         }
         context = dict(
-            session_id=session_id,
-            run_id=run_id,
-            agent_id=agent_id,
-            workspace_root=workspace_root,
-            permission_mode=permission_mode,
-            metadata=metadata,
+            session_id=activation.session_id,
+            run_id=activation.run_id,
+            agent_id=self.environment.agent_config.name,
+            workspace_root=self.environment.workspace_root,
+            permission_mode=self.environment.agent_config.permissions.writes,
+            metadata={"activation_id": activation.activation_id},
             cancellation=cancellation,
         )
         if not continuations:
@@ -978,7 +951,7 @@ class AgentRuntime:
         if steering_claim is not None:
             _, claimed_input = steering_claim
             message_delta = (*message_delta, claimed_input.message)
-        try:
+        with _steering_commit(activation, steering_claim):
             if subagent_call is not None:
                 committed_cursor = commits.finalize_subagent_result(
                     call=subagent_call,
@@ -997,37 +970,16 @@ class AgentRuntime:
                 )
             if committed_cursor != cursor_after:
                 raise IrisRunConflictError("tool-result commit 返回了意外 cursor")
-        except Exception:
-            if steering_claim is not None:
-                claimed_steering, claimed_input = steering_claim
-                _settle_steering_input(
-                    claimed_steering,
-                    activation=activation,
-                    submission_id=claimed_input.submission_id,
-                    reason="commit_failed",
-                )
-            raise
-        if steering_claim is not None:
-            claimed_steering, claimed_input = steering_claim
-            _settle_steering_input(
-                claimed_steering,
-                activation=activation,
-                submission_id=claimed_input.submission_id,
-            )
-        if stream_sink is not None:
-            stream_sink.emit(
-                _runtime_stream_event(
-                    "tool.completed",
-                    run_id=activation.run_id,
-                    session_id=activation.session_id,
-                    activation_id=activation.activation_id,
-                    step_index=tool_call.step_index,
-                    tool_call_id=tool_call.tool_call_id,
-                    tool_name=tool_call.tool_name,
-                    tool_ordinal=tool_call.ordinal,
-                    tool_result=result,
-                )
-            )
+        _emit_step_event(
+            stream_sink,
+            activation,
+            tool_call.step_index,
+            "tool.completed",
+            tool_call_id=tool_call.tool_call_id,
+            tool_name=tool_call.tool_name,
+            tool_ordinal=tool_call.ordinal,
+            tool_result=result,
+        )
         return committed_cursor
 
     async def _prepare_run_input(
@@ -1532,16 +1484,7 @@ class AgentRuntime:
                 else (),
             )
 
-        if stream_sink is not None:
-            stream_sink.emit(
-                _runtime_stream_event(
-                    "model.step.started",
-                    run_id=activation.run_id,
-                    session_id=activation.session_id,
-                    activation_id=activation.activation_id,
-                    step_index=cursor.step_index,
-                )
-            )
+        _emit_step_event(stream_sink, activation, cursor.step_index, "model.step.started")
 
         try:
             operation = self._execute_provider_request(
@@ -1587,12 +1530,39 @@ class AgentRuntime:
                 outcome=RuntimeActivationOutcome.CANCELLED,
                 cursor=cursor,
             )
-        message_delta = (assistant,)
+
+        def commit_step(
+            after: RuntimeCursor,
+            *,
+            prepared: tuple[RuntimeToolCall, ...] = (),
+            extra_input: Msg | None = None,
+        ) -> RuntimeCursor:
+            """提交一次模型响应，只有最终答复可直接恢复到终态。"""
+            committed = commits.commit_model_step(
+                RuntimeModelStepCommit(
+                    cursor_before=cursor,
+                    message_delta=(assistant,) if extra_input is None else (assistant, extra_input),
+                    assistant_message=assistant,
+                    input_tokens=response.input_tokens,
+                    output_tokens=response.output_tokens,
+                    total_tokens=response.total_tokens,
+                    prepared_tool_calls=prepared,
+                    cursor_after=after,
+                    resumability=(
+                        CheckpointResumability.OUTCOME_READY
+                        if after.position == "outcome_ready"
+                        else CheckpointResumability.SAFE
+                    ),
+                )
+            )
+            if committed != after:
+                raise IrisRunConflictError("model-step commit 返回了意外 cursor")
+            return committed
+
         read_state = _read_state_snapshot(
             self.environment.tool_bridge.read_state(activation.session_id)
         )
         if not assistant.tool_calls:
-            steering_claim = None
             if steering is not None:
                 if _activation_cancelled(commits, cancellation):
                     return RuntimeActivationResult(
@@ -1609,44 +1579,16 @@ class AgentRuntime:
                     activation.activation_id,
                 )
                 if claimed_input is not None:
-                    steering_claim = (steering, claimed_input)
-            if steering_claim is not None:
-                claimed_steering, claimed_input = steering_claim
-                cursor_after = RuntimeCursor(
-                    position="before_model",
-                    visible_tool_names=(),
-                    todo_reminder_step=cursor.todo_reminder_step,
-                    step_index=cursor.step_index + 1,
-                    read_state=read_state,
-                )
-                try:
-                    committed = commits.commit_model_step(
-                        RuntimeModelStepCommit(
-                            cursor_before=cursor,
-                            message_delta=(*message_delta, claimed_input.message),
-                            assistant_message=assistant,
-                            input_tokens=response.input_tokens,
-                            output_tokens=response.output_tokens,
-                            total_tokens=response.total_tokens,
-                            cursor_after=cursor_after,
-                        )
+                    cursor_after = RuntimeCursor(
+                        position="before_model",
+                        visible_tool_names=(),
+                        todo_reminder_step=cursor.todo_reminder_step,
+                        step_index=cursor.step_index + 1,
+                        read_state=read_state,
                     )
-                    if committed != cursor_after:
-                        raise IrisRunConflictError("model-step commit 返回了意外 cursor")
-                except Exception:
-                    _settle_steering_input(
-                        claimed_steering,
-                        activation=activation,
-                        submission_id=claimed_input.submission_id,
-                        reason="commit_failed",
-                    )
-                    raise
-                _settle_steering_input(
-                    claimed_steering,
-                    activation=activation,
-                    submission_id=claimed_input.submission_id,
-                )
-                return _ModelStepAdvance(cursor=committed)
+                    with _steering_commit(activation, (steering, claimed_input)):
+                        committed = commit_step(cursor_after, extra_input=claimed_input.message)
+                    return _ModelStepAdvance(cursor=committed)
 
             remind = (
                 todo_snapshot is not None
@@ -1675,24 +1617,7 @@ class AgentRuntime:
                     assistant_message=assistant,
                     read_state=read_state,
                 )
-            committed = commits.commit_model_step(
-                RuntimeModelStepCommit(
-                    cursor_before=cursor,
-                    message_delta=message_delta,
-                    assistant_message=assistant,
-                    input_tokens=response.input_tokens,
-                    output_tokens=response.output_tokens,
-                    total_tokens=response.total_tokens,
-                    cursor_after=cursor_after,
-                    resumability=(
-                        CheckpointResumability.SAFE
-                        if remind
-                        else CheckpointResumability.OUTCOME_READY
-                    ),
-                )
-            )
-            if committed != cursor_after:
-                raise IrisRunConflictError("model-step commit 返回了意外 cursor")
+            committed = commit_step(cursor_after)
             if remind:
                 return _ModelStepAdvance(cursor=committed)
             return RuntimeActivationResult(
@@ -1711,12 +1636,7 @@ class AgentRuntime:
         plan = self._prepare_tool_plan(
             assistant_message=assistant,
             commits=commits,
-            session_id=activation.session_id,
-            run_id=activation.run_id,
-            agent_id=self.environment.agent_config.name,
-            workspace_root=self.environment.workspace_root,
-            permission_mode=self.environment.agent_config.permissions.writes,
-            metadata={"activation_id": activation.activation_id},
+            activation=activation,
             visible_tool_names=visible_tool_names,
             cancellation=cancellation,
         )
@@ -1739,20 +1659,7 @@ class AgentRuntime:
             )
             for index, prepared in enumerate(plan.calls, start=1)
         )
-        committed = commits.commit_model_step(
-            RuntimeModelStepCommit(
-                cursor_before=cursor,
-                message_delta=message_delta,
-                assistant_message=assistant,
-                input_tokens=response.input_tokens,
-                output_tokens=response.output_tokens,
-                total_tokens=response.total_tokens,
-                prepared_tool_calls=prepared_facts,
-                cursor_after=cursor_after,
-            )
-        )
-        if committed != cursor_after:
-            raise IrisRunConflictError("model-step commit 返回了意外 cursor")
+        committed = commit_step(cursor_after, prepared=prepared_facts)
         return _ModelStepAdvance(cursor=committed, plan=plan)
 
     async def _compact_request(
@@ -1813,16 +1720,7 @@ class AgentRuntime:
             capture_port.request_capture(activation.run_id, snapshot.header.message_count)
         loop = asyncio.get_running_loop()
         operation_deadline = loop.time() + config.timeout_seconds
-        if stream_sink is not None:
-            stream_sink.emit(
-                _runtime_stream_event(
-                    "context.compaction.started",
-                    run_id=activation.run_id,
-                    session_id=activation.session_id,
-                    activation_id=activation.activation_id,
-                    step_index=cursor.step_index,
-                )
-            )
+        _emit_step_event(stream_sink, activation, cursor.step_index, "context.compaction.started")
         completed = False
         try:
             prompt_snapshot = snapshot_prompts(self.environment.prompt_source)
@@ -2015,26 +1913,11 @@ class AgentRuntime:
                 outcome=RuntimeActivationOutcome.FAILED, cursor=cursor, error=error
             )
         finally:
-            if not completed and stream_sink is not None:
-                stream_sink.emit(
-                    _runtime_stream_event(
-                        "context.compaction.failed",
-                        run_id=activation.run_id,
-                        session_id=activation.session_id,
-                        activation_id=activation.activation_id,
-                        step_index=cursor.step_index,
-                    )
+            if not completed:
+                _emit_step_event(
+                    stream_sink, activation, cursor.step_index, "context.compaction.failed"
                 )
-        if stream_sink is not None:
-            stream_sink.emit(
-                _runtime_stream_event(
-                    "context.compaction.completed",
-                    run_id=activation.run_id,
-                    session_id=activation.session_id,
-                    activation_id=activation.activation_id,
-                    step_index=cursor.step_index,
-                )
-            )
+        _emit_step_event(stream_sink, activation, cursor.step_index, "context.compaction.completed")
         return candidate
 
     async def _execute_provider_request(
@@ -2081,15 +1964,12 @@ class AgentRuntime:
                             total_tokens=model_event.usage.total_tokens,
                         )
                     try:
-                        stream_sink.emit(
-                            _runtime_stream_event(
-                                "model.event",
-                                run_id=activation.run_id,
-                                session_id=activation.session_id,
-                                activation_id=activation.activation_id,
-                                step_index=cursor.step_index,
-                                model_event=model_event,
-                            )
+                        _emit_step_event(
+                            stream_sink,
+                            activation,
+                            cursor.step_index,
+                            "model.event",
+                            model_event=model_event,
                         )
                     except Exception as exc:
                         raise _RuntimeSinkEmissionError(exc) from exc
@@ -2237,6 +2117,36 @@ def _parallel_tool_window(
     return tuple(window) if len(window) >= 2 else ()
 
 
+def _emit_step_event(
+    sink: RuntimeEventSink | None,
+    activation: RuntimeActivationInput,
+    step_index: int,
+    kind: _RuntimeStreamEventKind,
+    *,
+    model_event: ModelStreamEvent | None = None,
+    tool_call_id: str | None = None,
+    tool_name: str | None = None,
+    tool_ordinal: int | None = None,
+    tool_result: ToolResult | None = None,
+) -> None:
+    """为本次激活的实时事件补齐运行身份。"""
+    if sink is not None:
+        sink.emit(
+            RuntimeStreamEvent(
+                kind=kind,
+                run_id=activation.run_id,
+                session_id=activation.session_id,
+                activation_id=activation.activation_id,
+                step_index=step_index,
+                model_event=model_event,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                tool_ordinal=tool_ordinal,
+                tool_result=tool_result,
+            )
+        )
+
+
 def _emit_tool_preparing(
     sink: RuntimeEventSink | None,
     *,
@@ -2249,17 +2159,14 @@ def _emit_tool_preparing(
     if sink is None:
         return
     for ordinal, tool_call in enumerate(tool_calls, start=start_ordinal):
-        sink.emit(
-            _runtime_stream_event(
-                "tool.preparing",
-                run_id=activation.run_id,
-                session_id=activation.session_id,
-                activation_id=activation.activation_id,
-                step_index=cursor.step_index,
-                tool_call_id=tool_call.id,
-                tool_name=tool_call.name,
-                tool_ordinal=ordinal,
-            )
+        _emit_step_event(
+            sink,
+            activation,
+            cursor.step_index,
+            "tool.preparing",
+            tool_call_id=tool_call.id,
+            tool_name=tool_call.name,
+            tool_ordinal=ordinal,
         )
 
 
@@ -2286,6 +2193,29 @@ def _provider_stream_failure(
             },
         ),
     )
+
+
+@contextmanager
+def _steering_commit(
+    activation: RuntimeActivationInput,
+    claim: tuple[RuntimeSteeringPort, SteeringInput] | None,
+) -> Iterator[None]:
+    """同步提交并核对游标后才确认已认领的输入，失败时保留原异常。"""
+    if claim is None:
+        yield
+        return
+    steering, item = claim
+    try:
+        yield
+    except Exception:
+        _settle_steering_input(
+            steering,
+            activation=activation,
+            submission_id=item.submission_id,
+            reason="commit_failed",
+        )
+        raise
+    _settle_steering_input(steering, activation=activation, submission_id=item.submission_id)
 
 
 def _settle_steering_input(

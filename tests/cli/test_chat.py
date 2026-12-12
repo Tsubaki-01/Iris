@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import cast
+from unittest.mock import patch
 
 from iris.cli.chat import (
     ChatOptions,
@@ -12,7 +12,6 @@ from iris.cli.chat import (
 )
 from iris.exceptions import IrisProviderError, IrisRunStateError
 from iris.harness import AgentRunner, RunEvent
-from iris.harness._hooks import HookLifecycle
 from iris.hitl import (
     HumanInteraction,
     HumanInteractionRequest,
@@ -67,33 +66,6 @@ class SequenceRunner:
     ) -> list[RunEvent]:
         del run_id, after_sequence, limit
         return []
-
-
-class ErrorRunner:
-    """在 manager create admission 前抛出领域错误。"""
-
-    _goal_service: None = None
-
-    def __init__(self) -> None:
-        """使用与真实 Runner 相同的完成订阅 owner。"""
-        self._hook_lifecycle = HookLifecycle(cast(AgentRunner, self))
-
-    async def aclose(self) -> None:
-        """该替身没有自有资源。"""
-
-    def list_events(
-        self,
-        run_id: str,
-        after_sequence: int = 0,
-        *,
-        limit: int | None = None,
-    ) -> list[RunEvent]:
-        del run_id, after_sequence, limit
-        return []
-
-    async def _start_managed(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise IrisRunStateError("状态不允许")
 
 
 class FailingProvider:
@@ -192,13 +164,18 @@ def test_chat_loop_formats_iris_error(tmp_path: Path) -> None:
     outputs: list[str] = []
     errors: list[str] = []
 
-    code = run_chat_loop(
-        runner=ErrorRunner(),  # type: ignore[arg-type]
-        options=ChatOptions(config_path=tmp_path / "agent.yaml"),
-        input_func=lambda prompt: next(answers),
-        output_func=outputs.append,
-        error_func=errors.append,
+    runner = AgentRunner(
+        runtime=build_runtime(tmp_path, provider=StaticProvider(text_response("unused"))),
+        store=InMemoryLifecycleStore(),
     )
+    with patch.object(AgentRunner, "_start_managed", side_effect=IrisRunStateError("状态不允许")):
+        code = run_chat_loop(
+            runner=runner,
+            options=ChatOptions(config_path=tmp_path / "agent.yaml"),
+            input_func=lambda prompt: next(answers),
+            output_func=outputs.append,
+            error_func=errors.append,
+        )
 
     assert code == 1
     assert any("lifecycle:RUN_STATE_ERROR" in line for line in errors)

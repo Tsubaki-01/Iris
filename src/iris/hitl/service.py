@@ -38,7 +38,9 @@ class HumanInteractionService:
             raise IrisRunStateError("只有 active run 可以创建 interaction", run_id=run.run_id)
         if run.pending_interaction_id is not None:
             raise IrisRunStateError("active run 已包含 pending interaction", run_id=run.run_id)
-        normalized_expiry = _optional_aware_utc(expires_at, field_name="expires_at")
+        normalized_expiry = (
+            None if expires_at is None else _aware_utc(expires_at, field_name="expires_at")
+        )
         if normalized_expiry is not None and normalized_expiry <= run.updated_at:
             raise IrisRunStateError("interaction expiry 必须晚于创建时间", run_id=run.run_id)
         return HumanInteraction(
@@ -142,16 +144,6 @@ def _aware_utc(value: datetime, *, field_name: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise IrisRunStateError(f"{field_name} 必须包含时区")
     return value.astimezone(UTC)
-
-
-def _optional_aware_utc(
-    value: datetime | None,
-    *,
-    field_name: str,
-) -> datetime | None:
-    if value is None:
-        return None
-    return _aware_utc(value, field_name=field_name)
 
 
 __all__ = ["HumanInteractionService"]

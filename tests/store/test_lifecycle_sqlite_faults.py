@@ -347,7 +347,6 @@ def test_fork_second_message_failure_rolls_back_session_and_history(
         assert "injected fork copy failure" in str(captured.value.__cause__)
     finally:
         for connection in injected_connections:
-            connection.execute("DROP TRIGGER temp.fail_fork_message")
             connection.close()
 
     with sqlite3.connect(store.path) as connection:

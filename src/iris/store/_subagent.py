@@ -5,13 +5,19 @@ from datetime import datetime
 from ..exceptions import IrisRunConflictError, IrisRunStateError
 from ..hitl.models import HumanInteraction, InteractionStatus, SubagentExpiryOwner
 from ..lifecycle.models import (
+    RunCheckpoint,
+    RunEvent,
+    RunEventKind,
     RunPhase,
     RunRecord,
     RunToolCallRecord,
     SubagentRunLink,
     ToolCallPhase,
 )
-from ..lifecycle.store import FinalizeSubagentResult
+from ..lifecycle.store import FinalizeSubagentResult, RebindSubagentProxy
+from ..lifecycle.transitions import commit_tool_call, commit_tool_usage, replace_run
+from ._tool_results import matches_tool_subject
+from ._transitions import make_event
 
 
 def validate_parent_tool(
@@ -57,16 +63,10 @@ def validate_proxy_binding(
         or origin.child_interaction_id != child_interaction.interaction_id
     ):
         raise IrisRunConflictError("proxy origin 与 linked child interaction 不匹配")
-    subject = proxy.request.tool_call
     if (
         proxy.run_id != run.run_id
         or proxy.session_id != run.session_id
-        or proxy.tool_call_id != tool.tool_call_id
-        or proxy.step_index != tool.step_index
-        or subject.tool_call_id != tool.tool_call_id
-        or subject.tool_name != tool.tool_name
-        or subject.arguments != tool.arguments
-        or subject.fingerprint != tool.fingerprint
+        or not matches_tool_subject(proxy, tool)
     ):
         raise IrisRunConflictError("proxy 与 parent prepared tool subject 不匹配")
     if proxy.status is not InteractionStatus.PENDING:
@@ -127,3 +127,73 @@ def validate_final_proxy(proxy: HumanInteraction, now: datetime) -> None:
     ):
         return
     raise IrisRunStateError("proxy 尚未回答或未到 child-owned 期限")
+
+
+def build_rebind(
+    run: RunRecord, tool: RunToolCallRecord, checkpoint: RunCheckpoint, command: RebindSubagentProxy
+) -> tuple[RunRecord, RunCheckpoint, RunEvent]:
+    """只推进等待身份和检查点序号，保留执行位置。"""
+    proxy = command.pending_proxy
+    rebound = checkpoint.model_copy(update={"sequence": checkpoint.sequence + 1})
+    sequence = run.last_event_sequence + 1
+    updated = replace_run(
+        run,
+        phase=RunPhase.WAITING,
+        revision=run.revision + 1,
+        current_activation_id=None,
+        pending_interaction_id=proxy.interaction_id,
+        checkpoint_sequence=rebound.sequence,
+        last_event_sequence=sequence,
+        updated_at=command.now,
+    )
+    event = make_event(
+        updated,
+        RunEventKind.INTERACTION_SUSPENDED,
+        command.now,
+        sequence=sequence,
+        activation_id=command.parent_activation_id,
+        step_index=tool.step_index,
+        correlation_id=proxy.interaction_id,
+    )
+    return updated, rebound, event
+
+
+def build_finalization(
+    run: RunRecord, tool: RunToolCallRecord, command: FinalizeSubagentResult, activation_id: str
+) -> tuple[RunRecord, RunToolCallRecord, list[RunEvent]]:
+    """恢复等待中的父运行时先产生激活事件，再提交工具结果。"""
+    events: list[RunEvent] = []
+    if command.parent_activation_id is None:
+        events.append(
+            make_event(
+                run,
+                RunEventKind.ACTIVATION_STARTED,
+                command.now,
+                sequence=run.last_event_sequence + 1,
+                activation_id=activation_id,
+            )
+        )
+    updated = replace_run(
+        run,
+        phase=RunPhase.ACTIVE,
+        revision=run.revision + 1,
+        current_activation_id=activation_id,
+        pending_interaction_id=None,
+        usage=commit_tool_usage(run.usage),
+        checkpoint_sequence=command.checkpoint.sequence,
+        last_event_sequence=run.last_event_sequence + len(events) + 1,
+        updated_at=command.now,
+    )
+    events.append(
+        make_event(
+            updated,
+            RunEventKind.TOOL_CALL_COMMITTED,
+            command.now,
+            sequence=updated.last_event_sequence,
+            activation_id=activation_id,
+            step_index=tool.step_index,
+            correlation_id=tool.tool_call_id,
+        )
+    )
+    committed = commit_tool_call(tool, result=command.result, now=command.now)
+    return updated, committed, events

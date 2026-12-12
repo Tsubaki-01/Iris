@@ -414,36 +414,22 @@ class ToolExecutor:
                 timeout_owner=tool.timeout_owner,
             )
         except IrisToolNotFoundError:
-            return PreparedToolCall(
-                tool_use=tool_use,
-                preflight_result=self._error_result(
-                    tool_use,
-                    "NOT_FOUND",
-                    f"工具不存在: {tool_use.name}",
-                ),
-            )
+            tool = None
+            code, message = "NOT_FOUND", f"工具不存在: {tool_use.name}"
         except (IrisToolValidationError, ValidationError) as exc:
-            return PreparedToolCall(
-                tool_use=tool_use,
-                tool=tool,
-                preflight_result=self._error_result(
-                    tool_use,
-                    "VALIDATION_ERROR",
-                    str(exc),
-                    max_chars=tool.definition.max_result_chars if tool else None,
-                ),
-            )
+            code, message = "VALIDATION_ERROR", str(exc)
         except Exception as exc:
-            return PreparedToolCall(
-                tool_use=tool_use,
-                tool=tool,
-                preflight_result=self._error_result(
-                    tool_use,
-                    "PERMISSION_ERROR",
-                    str(exc),
-                    max_chars=tool.definition.max_result_chars if tool else None,
-                ),
-            )
+            code, message = "PERMISSION_ERROR", str(exc)
+        return PreparedToolCall(
+            tool_use=tool_use,
+            tool=tool,
+            preflight_result=self._error_result(
+                tool_use,
+                code,
+                message,
+                max_chars=tool.definition.max_result_chars if tool else None,
+            ),
+        )
 
     def _refresh_permission(
         self,
@@ -493,6 +479,25 @@ class ToolExecutor:
                 ),
             )
 
+    def _permission_failure(
+        self,
+        tool_use: ToolUseBlock,
+        decision: PermissionDecision,
+        max_chars: int | None,
+        message: str | None = None,
+    ) -> ToolResult:
+        return self._error_result(
+            tool_use,
+            "PERMISSION_ERROR",
+            decision.reason if message is None else message,
+            max_chars=max_chars,
+            details={
+                "require_confirmation": decision.effect is PermissionEffect.REQUIRE_HUMAN,
+                "effect": decision.effect.value,
+                **decision.metadata,
+            },
+        )
+
     def _permission_preflight_result(
         self,
         tool_use: ToolUseBlock,
@@ -501,28 +506,13 @@ class ToolExecutor:
     ) -> ToolResult | None:
         """把当前 permission decision 投影为预检错误。"""
         if decision.effect is PermissionEffect.DENY:
-            return self._error_result(
-                tool_use,
-                "PERMISSION_ERROR",
-                decision.reason,
-                max_chars=tool.definition.max_result_chars,
-                details={
-                    "require_confirmation": False,
-                    "effect": decision.effect.value,
-                    **decision.metadata,
-                },
-            )
+            return self._permission_failure(tool_use, decision, tool.definition.max_result_chars)
         if tool.definition.group == "human" and decision.effect is PermissionEffect.REQUIRE_HUMAN:
-            return self._error_result(
+            return self._permission_failure(
                 tool_use,
-                "PERMISSION_ERROR",
+                decision,
+                tool.definition.max_result_chars,
                 "human interaction tool 不能同时要求额外人工授权",
-                max_chars=tool.definition.max_result_chars,
-                details={
-                    "require_confirmation": True,
-                    "effect": decision.effect.value,
-                    **decision.metadata,
-                },
             )
         return None
 
@@ -538,17 +528,7 @@ class ToolExecutor:
         decision = prepared.permission
         max_chars = prepared.tool.definition.max_result_chars if prepared.tool else None
         if decision is not None and decision.effect is PermissionEffect.DENY:
-            return self._error_result(
-                prepared.tool_use,
-                "PERMISSION_ERROR",
-                decision.reason,
-                max_chars=max_chars,
-                details={
-                    "require_confirmation": False,
-                    "effect": decision.effect.value,
-                    **decision.metadata,
-                },
-            )
+            return self._permission_failure(prepared.tool_use, decision, max_chars)
         if prepared.human_request is not None and isinstance(
             prepared.human_request.prompt,
             QuestionPrompt,
@@ -564,17 +544,7 @@ class ToolExecutor:
             and decision.effect is PermissionEffect.REQUIRE_HUMAN
             and approved_tool_call_id != prepared.tool_use.id
         ):
-            return self._error_result(
-                prepared.tool_use,
-                "PERMISSION_ERROR",
-                decision.reason,
-                max_chars=max_chars,
-                details={
-                    "require_confirmation": True,
-                    "effect": decision.effect.value,
-                    **decision.metadata,
-                },
-            )
+            return self._permission_failure(prepared.tool_use, decision, max_chars)
         return None
 
     async def _execute_authorized(
@@ -621,7 +591,9 @@ class ToolExecutor:
         async def leaf() -> ToolResult:
             """保留 body 原异常给包装器，同时独立记录真实成功或失败。"""
             try:
-                result = await self._run_tool_body(tool, validated_input, context)
+                if context.cancellation is not None:
+                    context.cancellation.raise_if_requested()
+                result = await tool.arun(validated_input, context)
             except CONTROL_ERRORS as error:
                 control.record(error)
                 raise
@@ -735,9 +707,6 @@ class ToolExecutor:
             result = await self._run_call_operation(operation, context, control)
         except CONTROL_ERRORS as error:
             control.record(error)
-            if facts.last_result is None or context.execution_control is None:
-                raise control.control.error from None
-            result = facts.last_result
         except Exception as error:
             result = self._execution_error_result(tool_use, tool, error)
 
@@ -748,14 +717,13 @@ class ToolExecutor:
             result = facts.last_result
 
         # 所有 effect 后的结果在同一出口保存；落盘失败只返回错误，不重复尝试写入。
-        result = await self._finalize_result(
+        return await self._finalize_result(
             tool_use=tool_use,
             tool=tool,
             result=result.model_copy(update={"hook_feedback": hook_feedback}),
             context=context,
             revealed_tools=facts.revealed_tools,
         )
-        return result
 
     def _execution_error_result(
         self, tool_use: ToolUseBlock, tool: BaseTool, error: Exception
@@ -802,17 +770,6 @@ class ToolExecutor:
         if cancellation is not None and cancellation.requested:
             control.record(IrisCancellationRequestedError("工具调用响应 activation 取消"))
         return task.result()
-
-    async def _run_tool_body(
-        self,
-        tool: BaseTool,
-        validated_input: BaseModel | dict[str, Any],
-        context: ToolExecutionContext,
-    ) -> ToolResult:
-        """body 启动前检查最新信号；整条调用的取消及排空由外层唯一拥有。"""
-        if context.cancellation is not None:
-            context.cancellation.raise_if_requested()
-        return await tool.arun(validated_input, context)
 
     def _normalize_result_identity_and_artifact(
         self,

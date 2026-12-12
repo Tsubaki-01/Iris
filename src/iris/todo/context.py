@@ -5,7 +5,7 @@ from ..exceptions import IrisTemplateError, IrisTodoError
 from ..prompts import PromptSnapshot
 from .models import TodoSnapshot, TodoStatus
 
-_MARKERS = {
+TODO_MARKERS = {
     TodoStatus.PENDING: " ",
     TodoStatus.IN_PROGRESS: "-",
     TodoStatus.COMPLETED: "x",
@@ -31,7 +31,7 @@ def render_todo_context(
     Raises:
         IrisTodoError: Todo 模板无法读取、解析或渲染。
     """
-    variables = {"snapshot": snapshot, "markers": _MARKERS}
+    variables = {"snapshot": snapshot, "markers": TODO_MARKERS}
     parts: list[str] = []
     for template in ("todo_context", "todo_reminder") if remind else ("todo_context",):
         try:

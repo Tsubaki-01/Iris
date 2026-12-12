@@ -168,25 +168,22 @@ def load_mcp_config(path: Path, *, overrides: Mapping[str, MCPServerOverride]) -
                     }
                 )
             )
-        except ValidationError as error:
-            detail = error.errors(include_input=False)[0]
-            field = str(detail["loc"][0]) if detail["loc"] else "server"
-            cause = _config_error(server_id, field, detail["msg"])
+        except (ValidationError, IrisConfigError) as error:
+            if isinstance(error, ValidationError):
+                detail = error.errors(include_input=False)[0]
+                field = str(detail["loc"][0]) if detail["loc"] else "server"
+                cause = _config_error(server_id, field, detail["msg"])
+            else:
+                cause = error
             if required is not False:
                 raise cause from None
-            diagnostics.append(
-                MCPDiagnostic(server_id, "config", "MCP_CONFIG_INVALID", str(cause), field)
-            )
-        except IrisConfigError as error:
-            if required is not False:
-                raise
             diagnostics.append(
                 MCPDiagnostic(
                     server_id,
                     "config",
                     "MCP_CONFIG_INVALID",
-                    str(error),
-                    error.context.get("field"),
+                    str(cause),
+                    cause.context.get("field"),
                 )
             )
     return MCPConfig(tuple(servers), tuple(diagnostics))

@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
-from typing import Annotated, Any, Protocol, TypeVar, cast
+from typing import Annotated, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
@@ -23,7 +23,6 @@ from ..exceptions import (
     IrisRunConflictError,
     IrisRunNotFoundError,
     IrisRunPersistenceError,
-    IrisRunRecoveryError,
     IrisRunStateError,
 )
 from ..goal.models import GoalAdmission, GoalRunBinding, GoalSettlement, GoalSnapshot
@@ -41,8 +40,6 @@ from ..hitl.models import (
     HumanInteractionRequest,
     HumanInteractionResponse,
     InteractionStatus,
-    PermissionInteractionResponse,
-    QuestionInteractionResponse,
 )
 from ..lifecycle.history import (
     ChildRunPage,
@@ -67,7 +64,6 @@ from ..lifecycle.models import (
     ActivationStatus,
     AgentRunOptions,
     AgentRunRequest,
-    CheckpointResumability,
     RecoveryDisposition,
     RunCheckpoint,
     RunControlSnapshot,
@@ -77,7 +73,6 @@ from ..lifecycle.models import (
     RunPhase,
     RunRecord,
     RunResult,
-    RunStopReason,
     RunToolCallRecord,
     RunUsage,
     SessionCompaction,
@@ -114,41 +109,71 @@ from ..lifecycle.store import (
     SuspendRun,
 )
 from ..lifecycle.transitions import (
-    abandon_activation,
-    add_model_failure_usage,
     claim_tool_call,
     commit_tool_call,
     commit_tool_usage,
     replace_run,
-    reserve_model_step,
     settle_activation,
     validate_run_input_transition,
 )
-from ..message.message import Msg, TextBlock
-from ..tools.base import ToolErrorInfo, ToolResult
+from ..message.message import Msg
+from ..tools.base import ToolResult
 from ._compaction import add_compaction_usage, validate_compaction_commit
 from ._context_projection import append_result_projections, validate_context_commit
-from ._navigation import child_run_page, run_page, session_page
+from ._navigation import child_run_page, run_page, session_page, validate_event_cursor
+from ._recovery import build_abandonment, finalize_recovery, restart_recovery, validate_recovery
 from ._serialization import jsonable as _jsonable
 from ._session_history import (
     build_fork_point_page,
+    build_message_slice,
     project_fork_point,
     run_message_slice_bounds,
     validate_context_window_initialization,
     validate_fork_source,
 )
 from ._session_projection import advance_session_read_state, protected_run_indices
-from ._sqlite_messages import decode_session_message, decode_session_messages
+from ._sqlite_messages import decode_session_message, decode_session_messages, select_message_rows
 from ._sqlite_schema import create_schema, require_exact_schema
 from ._subagent import (
+    build_finalization,
+    build_rebind,
     validate_current_proxy,
     validate_final_proxy,
     validate_final_result,
     validate_parent_tool,
     validate_proxy_binding,
 )
-from ._terminal_closure import build_terminal_tool_closure
-from ._tool_results import is_preflight_result
+from ._terminal_closure import (
+    build_cancellation,
+    build_finish,
+    build_terminal_tool_closure,
+    validate_fence,
+    validate_finish,
+)
+from ._tool_results import (
+    bind_interaction_tool,
+    validate_claim,
+    validate_prepared_calls,
+    validate_tool_result,
+)
+from ._transitions import (
+    _ActiveCommand,
+    activation_outcome,
+    build_initial_run,
+    build_model_step,
+    build_reservation,
+    build_resolution,
+    build_resume,
+    closed_interaction,
+    make_event,
+    require_revision,
+    validate_active,
+    validate_checkpoint_replacement,
+    validate_pending_interaction,
+    validate_resolution,
+    validate_session_revision,
+    validate_step_usage,
+)
 
 _CommandT = TypeVar("_CommandT")
 _MutationT = TypeVar("_MutationT")
@@ -156,14 +181,6 @@ _ReadT = TypeVar("_ReadT")
 _RESPONSE_ADAPTER = TypeAdapter(HumanInteractionResponse)
 _SESSION_REVISION_ADAPTER = TypeAdapter(Annotated[int, Field(ge=0, strict=True)])
 _OPTIONAL_INDEX_ADAPTER = TypeAdapter(Annotated[int, Field(ge=0, strict=True)] | None)
-
-
-class _ActiveCommand(Protocol):
-    """Active mutation 共用的 CAS 与 activation fence 输入。"""
-
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
 
 
 class _SessionMetadata(BaseModel):
@@ -384,11 +401,7 @@ class SQLiteStore:
                 raise IrisGoalStateError("只能结算终态目标 Run", run_id=run_id)
             start = run.initial_session_message_count
             end = cast(int, run.terminal_session_message_count)
-            rows = connection.execute(
-                "SELECT ordinal, message_json FROM session_messages "
-                "WHERE session_id = ? AND ordinal > ? AND ordinal <= ? ORDER BY ordinal",
-                (run.session_id, start, end),
-            ).fetchall()
+            rows = select_message_rows(connection, run.session_id, start, end)
             messages = decode_session_messages(
                 rows,
                 expected_count=end - start,
@@ -519,19 +532,12 @@ class SQLiteStore:
         self, connection: sqlite3.Connection, run_id: str, tool_call_id: str, *, operation: str
     ) -> SubagentRunLink | None:
         """从 durable row 的解析边界加载 link。"""
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             "SELECT * FROM subagent_run_links WHERE parent_run_id = ? AND parent_tool_call_id = ?",
             (run_id, tool_call_id),
-        ).fetchone()
-        return (
-            None
-            if row is None
-            else _decode_row(
-                _subagent_link_from_row,
-                row,
-                path=self.path,
-                operation=operation,
-            )
+            _subagent_link_from_row,
+            operation,
         )
 
     def _require_subagent_link(
@@ -553,7 +559,7 @@ class SQLiteStore:
     ) -> tuple[RunRecord, RunToolCallRecord]:
         """在当前事务中核对 parent mutation 的 CAS 与操作边界。"""
         run = self._require_run(connection, command.parent_run_id, operation=operation)
-        self._require_revision(run, command.expected_parent_run_revision)
+        require_revision(run, command.expected_parent_run_revision)
         self._require_lane(connection, run)
         tool = self._require_tool_call(
             connection, run.run_id, command.parent_tool_call_id, operation=operation
@@ -571,72 +577,58 @@ class SQLiteStore:
         """利用 child 唯一索引读取持久父关系。"""
 
         def read(connection: sqlite3.Connection) -> SubagentRunLink | None:
-            row = connection.execute(
-                "SELECT * FROM subagent_run_links WHERE child_run_id = ?", (child_run_id,)
-            ).fetchone()
-            return (
-                None
-                if row is None
-                else _decode_row(
-                    _subagent_link_from_row, row, path=self.path, operation="load_parent_link"
-                )
+            return self._fetch_optional(
+                connection,
+                "SELECT * FROM subagent_run_links WHERE child_run_id = ?",
+                (child_run_id,),
+                _subagent_link_from_row,
+                "load_parent_link",
             )
 
         return self._read("load_parent_link", read)
 
     def admit_child_run(self, command: AdmitChildRun) -> SubagentRunLink:
         """在一个 IMMEDIATE transaction 中创建 child 与 link；重入优先复用 link。"""
-        with self._lock:
-            try:
-                with closing(self._connect()) as connection, connection:
-                    _execute(connection, "BEGIN IMMEDIATE")
-                    link = self._select_subagent_link(
-                        connection,
-                        command.parent_run_id,
-                        command.parent_tool_call_id,
-                        operation="admit_child_run",
-                    )
-                    if link is not None:
-                        return link
-                    self._require_subagent_parent(
-                        connection,
-                        command,
-                        command.child_create.now,
-                        operation="admit_child_run",
-                    )
-                    child = self._create_run(connection, command.child_create)
-                    link = SubagentRunLink.model_construct(
-                        parent_run_id=command.parent_run_id,
-                        parent_tool_call_id=command.parent_tool_call_id,
-                        child_run_id=child.run.run_id,
-                        agent_selector=command.agent_selector,
-                    )
-                    _execute(
-                        connection,
-                        "INSERT INTO subagent_run_links "
-                        "(parent_run_id, parent_tool_call_id, child_run_id, agent_selector) "
-                        "VALUES (?, ?, ?, ?)",
-                        (
-                            link.parent_run_id,
-                            link.parent_tool_call_id,
-                            link.child_run_id,
-                            link.agent_selector,
-                        ),
-                    )
-                    connection.commit()
-                    return link
-            except sqlite3.IntegrityError as exc:
-                raise IrisRunConflictError(
-                    "lifecycle SQLite constraint 冲突",
-                    path=str(self.path),
-                    operation="admit_child_run",
-                ) from exc
-            except sqlite3.Error as exc:
-                raise IrisRunPersistenceError(
-                    "lifecycle SQLite transaction 失败",
-                    path=str(self.path),
-                    operation="admit_child_run",
-                ) from exc
+        return self._mutate("admit_child_run", command, self._admit_child_run)
+
+    def _admit_child_run(
+        self, connection: sqlite3.Connection, command: AdmitChildRun
+    ) -> SubagentRunLink:
+        """在同一事务内优先返回已有关系，或创建并绑定子运行。"""
+        link = self._select_subagent_link(
+            connection,
+            command.parent_run_id,
+            command.parent_tool_call_id,
+            operation="admit_child_run",
+        )
+        if link is not None:
+            return link
+        self._require_subagent_parent(
+            connection,
+            command,
+            command.child_create.now,
+            operation="admit_child_run",
+        )
+        child = self._create_run(connection, command.child_create)
+        link = SubagentRunLink.model_construct(
+            parent_run_id=command.parent_run_id,
+            parent_tool_call_id=command.parent_tool_call_id,
+            child_run_id=child.run.run_id,
+            agent_selector=command.agent_selector,
+        )
+        _execute(
+            connection,
+            "INSERT INTO subagent_run_links "
+            "(parent_run_id, parent_tool_call_id, child_run_id, agent_selector) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                link.parent_run_id,
+                link.parent_tool_call_id,
+                link.child_run_id,
+                link.agent_selector,
+            ),
+        )
+        return link
 
     def rebind_subagent_proxy(self, command: RebindSubagentProxy) -> RunCommit:
         """原子绑定 parent proxy 并返回完整 WAITING facts。"""
@@ -690,30 +682,10 @@ class SQLiteStore:
             if old_proxy.status is not InteractionStatus.RESOLVED:
                 raise IrisRunStateError("只能替换已回答 proxy")
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
-        rebound = checkpoint.model_copy(update={"sequence": checkpoint.sequence + 1})
-        sequence = run.last_event_sequence + 1
-        updated = replace_run(
-            run,
-            phase=RunPhase.WAITING,
-            revision=run.revision + 1,
-            current_activation_id=None,
-            pending_interaction_id=proxy.interaction_id,
-            checkpoint_sequence=rebound.sequence,
-            last_event_sequence=sequence,
-            updated_at=command.now,
-        )
-        event = _make_event(
-            updated,
-            RunEventKind.INTERACTION_SUSPENDED,
-            command.now,
-            sequence=sequence,
-            activation_id=command.parent_activation_id,
-            step_index=tool.step_index,
-            correlation_id=proxy.interaction_id,
-        )
+        updated, rebound, event = build_rebind(run, tool, checkpoint, command)
         result = project_result(updated, proxy)
         if old_proxy is not None:
-            closed = _closed_interaction(old_proxy, command.now, "subagent_rebind")
+            closed = closed_interaction(old_proxy, command.now, "subagent_rebind")
             self._update_interaction(connection, old_proxy, closed)
         if activation is not None:
             self._update_activation(
@@ -757,7 +729,7 @@ class SQLiteStore:
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         next_session_revision = session.revision + bool(command.message_delta)
         activation_id = command.parent_activation_id or cast(str, command.resume_activation_id)
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run,
             checkpoint,
             command.checkpoint,
@@ -767,7 +739,6 @@ class SQLiteStore:
         )
         activation: ActivationRecord | None = None
         closed: HumanInteraction | None = None
-        events: list[RunEvent] = []
         if command.parent_activation_id is None:
             proxy = self._require_interaction(
                 connection, run.pending_interaction_id, operation=operation
@@ -776,12 +747,7 @@ class SQLiteStore:
             validate_final_proxy(proxy, command.now)
             if self._select_activation(connection, activation_id, operation=operation) is not None:
                 raise IrisRunConflictError("activation_id 已存在", activation_id=activation_id)
-            row = connection.execute(
-                "SELECT COALESCE(MAX(ordinal), 0) AS max_ordinal "
-                "FROM run_activations WHERE run_id = ?",
-                (run.run_id,),
-            ).fetchone()
-            ordinal = int(row["max_ordinal"]) + 1
+            ordinal = self._next_ordinal(connection, run.run_id)
             activation = ActivationRecord(
                 activation_id=activation_id,
                 run_id=run.run_id,
@@ -790,39 +756,8 @@ class SQLiteStore:
                 status=ActivationStatus.ACTIVE,
                 started_at=command.now,
             )
-            closed = _closed_interaction(proxy, command.now, "subagent_finalized")
-            events.append(
-                _make_event(
-                    run,
-                    RunEventKind.ACTIVATION_STARTED,
-                    command.now,
-                    sequence=run.last_event_sequence + 1,
-                    activation_id=activation_id,
-                )
-            )
-        updated = replace_run(
-            run,
-            phase=RunPhase.ACTIVE,
-            revision=run.revision + 1,
-            current_activation_id=activation_id,
-            pending_interaction_id=None,
-            usage=commit_tool_usage(run.usage),
-            checkpoint_sequence=command.checkpoint.sequence,
-            last_event_sequence=run.last_event_sequence + len(events) + 1,
-            updated_at=command.now,
-        )
-        events.append(
-            _make_event(
-                updated,
-                RunEventKind.TOOL_CALL_COMMITTED,
-                command.now,
-                sequence=updated.last_event_sequence,
-                activation_id=activation_id,
-                step_index=tool.step_index,
-                correlation_id=tool.tool_call_id,
-            )
-        )
-        committed = commit_tool_call(tool, result=command.result, now=command.now)
+            closed = closed_interaction(proxy, command.now, "subagent_finalized")
+        updated, committed, events = build_finalization(run, tool, command, activation_id)
         if command.message_delta:
             self._update_session(connection, session, command.message_delta, command.now)
         self._update_run(connection, run, updated, next_session_revision)
@@ -949,20 +884,15 @@ class SQLiteStore:
         """只读取 session 归属与 activation/cancellation 判断所需的字段。"""
 
         def read(connection: sqlite3.Connection) -> RunControlSnapshot | None:
-            row = connection.execute(
+            return self._fetch_optional(
+                connection,
                 """SELECT run_id, session_id, phase, run_revision, current_activation_id,
                     cancellation_requested_at, cancellation_reason,
                     last_event_sequence, updated_at
                 FROM agent_runs WHERE run_id = ?""",
                 (run_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return _decode_row(
                 _row_to_run_control,
-                row,
-                path=self.path,
-                operation="load_run_control",
+                "load_run_control",
             )
 
         return self._read("load_run_control", read)
@@ -1070,11 +1000,9 @@ class SQLiteStore:
                 else None
             )
             start = metadata.compaction.covered_message_count if metadata.compaction else 0
-            rows = connection.execute(
-                "SELECT ordinal, message_json FROM session_messages "
-                "WHERE session_id = ? AND ordinal > ? AND ordinal <= ? ORDER BY ordinal",
-                (metadata.session_id, start, metadata.message_count),
-            ).fetchall()
+            rows = select_message_rows(
+                connection, metadata.session_id, start, metadata.message_count
+            )
             candidates: set[int] = set()
             if initial < metadata.message_count:
                 candidates.add(initial)
@@ -1197,11 +1125,7 @@ class SQLiteStore:
                 after_count=after_count,
                 limit=limit,
             )
-            rows = connection.execute(
-                """SELECT ordinal, message_json FROM session_messages
-                WHERE session_id = ? AND ordinal > ? AND ordinal <= ? ORDER BY ordinal""",
-                (run.session_id, start, end),
-            ).fetchall()
+            rows = select_message_rows(connection, run.session_id, start, end)
             return run, start, end, rows
 
         run, start, end, rows = self._read(operation, read)
@@ -1212,17 +1136,7 @@ class SQLiteStore:
             path=self.path,
             operation=operation,
         )
-        return RunMessageSlice(
-            source_id=self.source_id,
-            run_id=run.run_id,
-            session_id=run.session_id,
-            initial_message_count=run.initial_session_message_count,
-            start_message_count=start,
-            end_message_count=end,
-            terminal_message_count=run.terminal_session_message_count,
-            outcome=run.stop_reason,
-            messages=tuple(messages),
-        )
+        return build_message_slice(self.source_id, run, start, end, messages)
 
     def list_sessions(self, *, after: SessionCursor | None = None, limit: int = 50) -> SessionPage:
         """在一条有限 SQL 查询中读取根会话及最新 Run。"""
@@ -1509,23 +1423,10 @@ class SQLiteStore:
         """按 step/ordinal 读取工具事实，可在同一连接中限定一个模型步。"""
 
         def read(connection: sqlite3.Connection) -> list[RunToolCallRecord]:
-            if self._select_run(connection, run_id, operation="list_tool_calls") is None:
-                raise IrisRunNotFoundError("run 不存在", run_id=run_id)
-            query = "SELECT * FROM run_tool_calls WHERE run_id = ?"
-            parameters: tuple[object, ...] = (run_id,)
-            if step_index is not None:
-                query += " AND step_index = ?"
-                parameters += (step_index,)
-            query += " ORDER BY step_index, ordinal"
-            return [
-                _decode_row(
-                    _row_to_tool_call,
-                    row,
-                    path=self.path,
-                    operation="list_tool_calls",
-                )
-                for row in connection.execute(query, parameters)
-            ]
+            self._require_run(connection, run_id, operation="list_tool_calls")
+            return self._ordered_tool_calls(
+                connection, run_id, "list_tool_calls", step_index=step_index
+            )
 
         return self._read("list_tool_calls", read)
 
@@ -1560,31 +1461,16 @@ class SQLiteStore:
         limit: int | None = None,
     ) -> list[RunEvent]:
         """按 sequence 返回游标后的 durable events，可在 SQL 层限制条数。"""
-        if after_sequence < 0:
-            raise IrisRunStateError("after_sequence 不能小于 0", after_sequence=after_sequence)
-        if limit is not None and (
-            isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
-        ):
-            raise IrisRunStateError("limit 必须是正整数", limit=limit)
+        validate_event_cursor(after_sequence, limit)
 
         def read(connection: sqlite3.Connection) -> list[RunEvent]:
-            if self._select_run(connection, run_id, operation="list_events") is None:
-                raise IrisRunNotFoundError("run 不存在", run_id=run_id)
-            if limit is None:
-                rows = connection.execute(
-                    """SELECT * FROM run_events
-                    WHERE run_id = ? AND sequence > ?
-                    ORDER BY sequence""",
-                    (run_id, after_sequence),
-                )
-            else:
-                rows = connection.execute(
-                    """SELECT * FROM run_events
-                    WHERE run_id = ? AND sequence > ?
-                    ORDER BY sequence
-                    LIMIT ?""",
-                    (run_id, after_sequence, limit),
-                )
+            self._require_run(connection, run_id, operation="list_events")
+            query = "SELECT * FROM run_events WHERE run_id = ? AND sequence > ? ORDER BY sequence"
+            parameters: tuple[object, ...] = (run_id, after_sequence)
+            if limit is not None:
+                query += " LIMIT ?"
+                parameters += (limit,)
+            rows = connection.execute(query, parameters)
             return [
                 _decode_row(
                     _row_to_event,
@@ -1616,8 +1502,6 @@ class SQLiteStore:
                     commit = handler(connection, deepcopy(command))
                     connection.commit()
                     return deepcopy(commit)
-            except (IrisRunConflictError, IrisRunPersistenceError):
-                raise
             except sqlite3.IntegrityError as exc:
                 raise IrisRunConflictError(
                     "lifecycle SQLite constraint 冲突",
@@ -1716,17 +1600,6 @@ class SQLiteStore:
             )
         return tool_call
 
-    @staticmethod
-    def _require_revision(run: RunRecord, expected: int) -> None:
-        """校验 run revision CAS。"""
-        if run.revision != expected:
-            raise IrisRunConflictError(
-                "run revision 已变化",
-                run_id=run.run_id,
-                expected=expected,
-                actual=run.revision,
-            )
-
     def _require_lane(
         self,
         connection: sqlite3.Connection,
@@ -1749,15 +1622,26 @@ class SQLiteStore:
     ) -> RunRecord:
         """校验 active run、revision、activation fence 与 lane。"""
         run = self._require_run(connection, command.run_id, operation=operation)
-        self._require_revision(run, command.expected_run_revision)
-        if run.phase is RunPhase.TERMINAL:
-            raise IrisRunStateError("terminal run 不接受进一步 mutation", run_id=run.run_id)
-        if run.phase is not RunPhase.ACTIVE:
-            raise IrisRunStateError("command 要求 active run", run_id=run.run_id)
-        if run.current_activation_id != command.activation_id:
-            raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
+        validate_active(run, command)
         self._require_lane(connection, run)
         return run
+
+    @staticmethod
+    def _next_ordinal(connection: sqlite3.Connection, run_id: str) -> int:
+        """在当前写事务内取得下一次激活序号。"""
+        row = connection.execute(
+            "SELECT COALESCE(MAX(ordinal), 0) FROM run_activations WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return int(row[0]) + 1
+
+    def _session_or_empty(
+        self, connection: sqlite3.Connection, session_id: str, operation: str
+    ) -> _SessionMetadata:
+        """仅为允许缺省会话的操作提供初始版本。"""
+        return self._select_session_metadata(
+            connection, session_id, operation=operation
+        ) or _SessionMetadata(session_id=session_id, revision=0, message_count=0, updated_at=None)
 
     def _require_history_preconditions(
         self,
@@ -1768,52 +1652,9 @@ class SQLiteStore:
         operation: str,
     ) -> _SessionMetadata:
         """只读 metadata 校验 session history revision。"""
-        session = self._select_session_metadata(
-            connection,
-            run.session_id,
-            operation=operation,
-        )
-        if session is None:
-            session = _SessionMetadata(
-                session_id=run.session_id,
-                revision=0,
-                message_count=0,
-                updated_at=None,
-            )
-        if session.revision != expected_session_revision:
-            raise IrisRunConflictError(
-                "session revision 已变化",
-                session_id=run.session_id,
-                expected=expected_session_revision,
-                actual=session.revision,
-            )
+        session = self._session_or_empty(connection, run.session_id, operation)
+        validate_session_revision(run.session_id, session.revision, expected_session_revision)
         return session
-
-    def _select_result(
-        self,
-        connection: sqlite3.Connection,
-        run: RunRecord,
-        *,
-        operation: str,
-    ) -> RunResult | None:
-        """从当前连接读取并投影目标 run 的 durable result。"""
-        if run.phase is RunPhase.ACTIVE:
-            return None
-        interaction = (
-            self._select_interaction(
-                connection,
-                run.pending_interaction_id,
-                operation=operation,
-            )
-            if run.phase is RunPhase.WAITING
-            else None
-        )
-        return _project_durable_result(
-            run,
-            interaction,
-            path=self.path,
-            operation=operation,
-        )
 
     def _resume_waiting_run(
         self,
@@ -1823,7 +1664,7 @@ class SQLiteStore:
         """从 resolved waiting run 增量建立新的 active fence。"""
         operation = "resume_waiting_run"
         run = self._require_run(connection, command.run_id, operation=operation)
-        self._require_revision(run, command.expected_run_revision)
+        require_revision(run, command.expected_run_revision)
         if run.phase is not RunPhase.WAITING:
             raise IrisRunStateError("只有 waiting run 可以开始新 activation", run_id=run.run_id)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
@@ -1853,52 +1694,9 @@ class SQLiteStore:
             )
         self._require_lane(connection, run)
 
-        row = connection.execute(
-            """SELECT COALESCE(MAX(ordinal), 0) AS max_ordinal
-            FROM run_activations WHERE run_id = ?""",
-            (run.run_id,),
-        ).fetchone()
-        ordinal = int(row["max_ordinal"]) + 1
-        activation = ActivationRecord(
-            activation_id=command.new_activation_id,
-            run_id=run.run_id,
-            ordinal=ordinal,
-            kind=command.kind,
-            status=ActivationStatus.ACTIVE,
-            started_at=command.now,
-        )
-        rebound = checkpoint.model_copy(
-            update={
-                "sequence": checkpoint.sequence + 1,
-                "activation_id": activation.activation_id,
-            }
-        )
-        closed = interaction.model_copy(
-            deep=True,
-            update={
-                "status": InteractionStatus.CLOSED,
-                "version": interaction.version + 1,
-                "closed_at": command.now,
-                "close_reason": "resumed",
-            },
-        )
-        event_sequence = run.last_event_sequence + 1
-        updated = _replace_run(
-            run,
-            phase=RunPhase.ACTIVE,
-            revision=run.revision + 1,
-            current_activation_id=activation.activation_id,
-            pending_interaction_id=None,
-            checkpoint_sequence=rebound.sequence,
-            last_event_sequence=event_sequence,
-            updated_at=command.now,
-        )
-        event = _make_event(
-            updated,
-            RunEventKind.ACTIVATION_STARTED,
-            command.now,
-            sequence=event_sequence,
-            activation_id=activation.activation_id,
+        ordinal = self._next_ordinal(connection, run.run_id)
+        updated, activation, rebound, closed, event = build_resume(
+            run, checkpoint, interaction, command, ordinal
         )
         self._touch_session(
             connection,
@@ -1932,26 +1730,7 @@ class SQLiteStore:
                 granted=False, commit=RunCommit(run=run, checkpoint=checkpoint)
             )
 
-        usage = reserve_model_step(run.usage)
-        updated_checkpoint = checkpoint.model_copy(
-            update={"model_steps_reserved": usage.model_steps_reserved}
-        )
-        sequence = run.last_event_sequence + 1
-        updated = _replace_run(
-            run,
-            revision=run.revision + 1,
-            usage=usage,
-            last_event_sequence=sequence,
-            updated_at=command.now,
-        )
-        event = _make_event(
-            updated,
-            RunEventKind.MODEL_STEP_RESERVED,
-            command.now,
-            sequence=sequence,
-            activation_id=command.activation_id,
-            step_index=usage.model_steps_reserved - 1,
-        )
+        updated, updated_checkpoint, event = build_reservation(run, checkpoint, command)
         self._touch_session(
             connection,
             run.session_id,
@@ -1975,7 +1754,7 @@ class SQLiteStore:
         operation = "record_compaction_usage"
         run = self._require_active(connection, command, operation=operation)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
-        updated = _replace_run(
+        updated = replace_run(
             run,
             revision=run.revision + 1,
             usage=add_compaction_usage(run.usage, command.usage),
@@ -1996,13 +1775,13 @@ class SQLiteStore:
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         validate_context_commit(run, checkpoint, command.checkpoint)
         revision = session.revision + 1
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run, checkpoint, command.checkpoint, command.activation_id, revision, run.usage
         )
         window = append_result_projections(
             cast(SessionContextWindow, session.context_window), command.additions
         )
-        updated = _replace_run(
+        updated = replace_run(
             run,
             revision=run.revision + 1,
             checkpoint_sequence=command.checkpoint.sequence,
@@ -2046,7 +1825,7 @@ class SQLiteStore:
             previous_compaction=session.compaction,
         )
         next_revision = session.revision + 1
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run,
             current_checkpoint,
             command.checkpoint,
@@ -2055,14 +1834,14 @@ class SQLiteStore:
             run.usage,
         )
         sequence = run.last_event_sequence + 1
-        updated = _replace_run(
+        updated = replace_run(
             run,
             revision=run.revision + 1,
             checkpoint_sequence=command.checkpoint.sequence,
             last_event_sequence=sequence,
             updated_at=command.now,
         )
-        event = _make_event(
+        event = make_event(
             updated,
             RunEventKind.CONTEXT_COMPACTED,
             command.now,
@@ -2118,7 +1897,7 @@ class SQLiteStore:
         )
         changes_session = bool(command.message_delta or command.initial_context_window is not None)
         next_revision = session.revision + changes_session
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run,
             current_checkpoint,
             command.checkpoint,
@@ -2126,7 +1905,7 @@ class SQLiteStore:
             next_revision,
             run.usage,
         )
-        updated = _replace_run(
+        updated = replace_run(
             run,
             revision=run.revision + 1,
             checkpoint_sequence=command.checkpoint.sequence,
@@ -2168,7 +1947,7 @@ class SQLiteStore:
             operation=operation,
         )
         next_session_revision = session.revision + bool(command.message_delta)
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run,
             current_checkpoint,
             command.checkpoint,
@@ -2176,49 +1955,19 @@ class SQLiteStore:
             next_session_revision,
             command.usage,
         )
-        if command.usage.model_steps_reserved != run.usage.model_steps_reserved:
-            raise IrisRunConflictError("model-step reserved counter 已变化", run_id=run.run_id)
-        if command.usage.model_steps_committed != run.usage.model_steps_committed + 1:
-            raise IrisRunStateError("model-step commit 必须恰好推进一个 committed counter")
-        prepared = self._validate_prepared_calls(
-            connection,
+        validate_step_usage(run, command.usage)
+        prepared = validate_prepared_calls(
             run,
             command.prepared_tool_calls,
-            operation=operation,
+            lambda identity: (
+                self._select_tool_call(connection, run.run_id, identity, operation=operation)
+                is not None
+            ),
         )
-        sequence = run.last_event_sequence + 1
-        updated = _replace_run(
-            run,
-            revision=run.revision + 1,
-            usage=command.usage,
-            assistant_message=command.assistant_message,
-            checkpoint_sequence=command.checkpoint.sequence,
-            last_event_sequence=sequence,
-            updated_at=command.now,
+        updated, event = build_model_step(run, command)
+        committed_session_revision = self._apply_message_delta(
+            connection, session, command.message_delta, command.now
         )
-        event = _make_event(
-            updated,
-            RunEventKind.MODEL_STEP_COMMITTED,
-            command.now,
-            sequence=sequence,
-            activation_id=command.activation_id,
-            step_index=command.usage.model_steps_committed - 1,
-        )
-        committed_session_revision: int | None = None
-        if command.message_delta:
-            committed_session_revision = self._update_session(
-                connection,
-                session,
-                command.message_delta,
-                command.now,
-            )
-        else:
-            self._touch_session(
-                connection,
-                session.session_id,
-                session.revision,
-                command.now,
-            )
         self._update_run(connection, run, updated, next_session_revision)
         self._update_checkpoint(
             connection,
@@ -2250,20 +1999,7 @@ class SQLiteStore:
             command.tool_call_id,
             operation=operation,
         )
-        if tool_call.version != command.expected_tool_version:
-            raise IrisRunConflictError(
-                "tool call version 已变化",
-                tool_call_id=command.tool_call_id,
-            )
-        if tool_call.fingerprint != command.fingerprint:
-            raise IrisRunConflictError(
-                "tool call fingerprint 不匹配",
-                tool_call_id=command.tool_call_id,
-            )
-        if tool_call.phase is not ToolCallPhase.PREPARED:
-            raise IrisRunStateError("只有 prepared tool call 可以 claim")
-        if run.cancellation_requested_at is not None:
-            raise IrisRunStateError("已请求取消的 run 不接受新的 tool call claim")
+        validate_claim(run, tool_call, command)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         claimed = claim_tool_call(
             tool_call,
@@ -2271,13 +2007,13 @@ class SQLiteStore:
             now=command.now,
         )
         sequence = run.last_event_sequence + 1
-        updated = _replace_run(
+        updated = replace_run(
             run,
             revision=run.revision + 1,
             last_event_sequence=sequence,
             updated_at=command.now,
         )
-        event = _make_event(
+        event = make_event(
             updated,
             RunEventKind.TOOL_CALL_CLAIMED,
             command.now,
@@ -2321,38 +2057,15 @@ class SQLiteStore:
             command.tool_call_id,
             operation=operation,
         )
-        if tool_call.version != command.expected_tool_version:
-            raise IrisRunConflictError(
-                "tool call version 已变化",
-                tool_call_id=command.tool_call_id,
-            )
-        if command.result.tool_use_id != tool_call.tool_call_id:
-            raise IrisRunConflictError(
-                "tool result identity 不匹配",
-                tool_call_id=command.tool_call_id,
-            )
-        if command.result.tool_name != tool_call.tool_name:
-            raise IrisRunConflictError(
-                "tool result name 不匹配",
-                tool_call_id=command.tool_call_id,
-            )
-        if (
-            tool_call.phase is ToolCallPhase.PREPARED
-            and not is_preflight_result(command.result)
-            and not self._is_interaction_result(
-                connection,
-                tool_call,
-                command.result,
-                operation=operation,
-            )
-        ):
-            raise IrisRunStateError("可能包含副作用的工具结果必须先 claim")
-        if tool_call.phase not in {ToolCallPhase.PREPARED, ToolCallPhase.CLAIMED}:
-            raise IrisRunStateError("当前 tool call phase 不能提交 result")
+        validate_tool_result(
+            tool_call,
+            command,
+            lambda identity: self._select_interaction(connection, identity, operation=operation),
+        )
 
         next_session_revision = session.revision + bool(command.message_delta)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run,
             checkpoint,
             command.checkpoint,
@@ -2367,7 +2080,7 @@ class SQLiteStore:
         )
         usage = commit_tool_usage(run.usage)
         sequence = run.last_event_sequence + 1
-        updated = _replace_run(
+        updated = replace_run(
             run,
             revision=run.revision + 1,
             usage=usage,
@@ -2375,7 +2088,7 @@ class SQLiteStore:
             last_event_sequence=sequence,
             updated_at=command.now,
         )
-        event = _make_event(
+        event = make_event(
             updated,
             RunEventKind.TOOL_CALL_COMMITTED,
             command.now,
@@ -2384,21 +2097,9 @@ class SQLiteStore:
             step_index=tool_call.step_index,
             correlation_id=tool_call.tool_call_id,
         )
-        committed_session_revision: int | None = None
-        if command.message_delta:
-            committed_session_revision = self._update_session(
-                connection,
-                session,
-                command.message_delta,
-                command.now,
-            )
-        else:
-            self._touch_session(
-                connection,
-                session.session_id,
-                session.revision,
-                command.now,
-            )
+        committed_session_revision = self._apply_message_delta(
+            connection, session, command.message_delta, command.now
+        )
         self._update_run(connection, run, updated, next_session_revision)
         self._update_checkpoint(connection, checkpoint, command.checkpoint, command.now)
         self._update_tool_call(connection, tool_call, committed_call)
@@ -2426,7 +2127,7 @@ class SQLiteStore:
         )
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         next_session_revision = session.revision + bool(command.message_delta)
-        _validate_checkpoint_replacement(
+        validate_checkpoint_replacement(
             run,
             checkpoint,
             command.checkpoint,
@@ -2435,7 +2136,7 @@ class SQLiteStore:
             command.usage,
         )
         interaction = command.pending_interaction
-        _validate_pending_interaction(run, interaction)
+        validate_pending_interaction(run, interaction)
         open_row = connection.execute(
             """SELECT interaction_id FROM run_interactions
             WHERE run_id = ? AND status IN ('pending', 'resolved')
@@ -2444,11 +2145,13 @@ class SQLiteStore:
         ).fetchone()
         if open_row is not None:
             raise IrisRunConflictError("run 已存在 open interaction", run_id=run.run_id)
-        prepared = self._validate_prepared_calls(
-            connection,
+        prepared = validate_prepared_calls(
             run,
             command.prepared_tool_calls,
-            operation=operation,
+            lambda identity: (
+                self._select_tool_call(connection, run.run_id, identity, operation=operation)
+                is not None
+            ),
         )
         interaction_tool = next(
             (item for item in prepared if item.tool_call_id == interaction.tool_call_id),
@@ -2461,23 +2164,7 @@ class SQLiteStore:
                 interaction.tool_call_id,
                 operation=operation,
             )
-        if interaction_tool is None or interaction_tool.phase is not ToolCallPhase.PREPARED:
-            raise IrisRunConflictError("interaction 缺少对应 prepared tool call")
-        subject = interaction.request.tool_call
-        if (
-            interaction.tool_call_id != interaction_tool.tool_call_id
-            or interaction.step_index != interaction_tool.step_index
-            or subject.tool_call_id != interaction_tool.tool_call_id
-            or subject.tool_name != interaction_tool.tool_name
-            or subject.arguments != interaction_tool.arguments
-            or subject.fingerprint != interaction_tool.fingerprint
-        ):
-            raise IrisRunConflictError("interaction 与 prepared tool call subject 不匹配")
-        if interaction_tool.interaction_id not in {None, interaction.interaction_id}:
-            raise IrisRunConflictError("prepared tool call 已绑定其他 interaction")
-        bound_interaction_tool = interaction_tool.model_copy(
-            update={"interaction_id": interaction.interaction_id}
-        )
+        bound_interaction_tool = bind_interaction_tool(interaction, interaction_tool)
         activation = self._require_activation(
             connection,
             command.activation_id,
@@ -2489,7 +2176,7 @@ class SQLiteStore:
             ended_at=command.now,
         )
         sequence = run.last_event_sequence + 1
-        updated = _replace_run(
+        updated = replace_run(
             run,
             phase=RunPhase.WAITING,
             revision=run.revision + 1,
@@ -2501,7 +2188,7 @@ class SQLiteStore:
             last_event_sequence=sequence,
             updated_at=command.now,
         )
-        event = _make_event(
+        event = make_event(
             updated,
             RunEventKind.INTERACTION_SUSPENDED,
             command.now,
@@ -2511,21 +2198,9 @@ class SQLiteStore:
             correlation_id=interaction.interaction_id,
         )
         result = project_result(updated, interaction)
-        committed_session_revision: int | None = None
-        if command.message_delta:
-            committed_session_revision = self._update_session(
-                connection,
-                session,
-                command.message_delta,
-                command.now,
-            )
-        else:
-            self._touch_session(
-                connection,
-                session.session_id,
-                session.revision,
-                command.now,
-            )
+        committed_session_revision = self._apply_message_delta(
+            connection, session, command.message_delta, command.now
+        )
         self._update_run(connection, run, updated, next_session_revision)
         self._update_activation(connection, activation, settled)
         self._update_checkpoint(connection, checkpoint, command.checkpoint, command.now)
@@ -2538,7 +2213,9 @@ class SQLiteStore:
                 else tool_call,
             )
         if all(tool_call.tool_call_id != interaction.tool_call_id for tool_call in prepared):
-            self._update_tool_call(connection, interaction_tool, bound_interaction_tool)
+            self._update_tool_call(
+                connection, cast(RunToolCallRecord, interaction_tool), bound_interaction_tool
+            )
         self._insert_event(connection, event)
         return RunCommit(
             run=updated,
@@ -2564,10 +2241,7 @@ class SQLiteStore:
             command.interaction_id,
             operation=operation,
         )
-        if run.pending_interaction_id != interaction.interaction_id:
-            raise IrisRunConflictError("interaction 已不再属于 run 当前等待")
-        if interaction.request.prompt.kind != command.response.kind:
-            raise IrisRunConflictError("interaction response kind 不匹配")
+        validate_resolution(run, interaction, command)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         if interaction.status is InteractionStatus.RESOLVED:
             if interaction.response != command.response:
@@ -2579,39 +2253,7 @@ class SQLiteStore:
                 events=(),
                 result=project_result(run, interaction),
             )
-        self._require_revision(run, command.expected_run_revision)
-        if interaction.version != command.expected_interaction_version:
-            raise IrisRunConflictError("interaction version 已变化")
-        if interaction.status is not InteractionStatus.PENDING:
-            raise IrisRunStateError("只有 pending interaction 可以 resolve")
-        if interaction.expires_at is not None and command.now >= interaction.expires_at:
-            raise IrisRunStateError(
-                "interaction 已过期",
-                interaction_id=interaction.interaction_id,
-            )
-        resolved = interaction.model_copy(
-            deep=True,
-            update={
-                "status": InteractionStatus.RESOLVED,
-                "response": command.response,
-                "version": interaction.version + 1,
-                "resolved_at": command.now,
-            },
-        )
-        sequence = run.last_event_sequence + 1
-        updated = _replace_run(
-            run,
-            revision=run.revision + 1,
-            last_event_sequence=sequence,
-            updated_at=command.now,
-        )
-        event = _make_event(
-            updated,
-            RunEventKind.INTERACTION_RESOLVED,
-            command.now,
-            sequence=sequence,
-            correlation_id=interaction.interaction_id,
-        )
+        updated, resolved, event = build_resolution(run, interaction, command)
         result = project_result(updated, resolved)
         self._touch_session(
             connection,
@@ -2630,62 +2272,6 @@ class SQLiteStore:
             result=result,
         )
 
-    def _is_interaction_result(
-        self,
-        connection: sqlite3.Connection,
-        tool_call: RunToolCallRecord,
-        result: ToolResult,
-        *,
-        operation: str,
-    ) -> bool:
-        """验证 closed interaction 是否精确授权当前无 claim 结果。"""
-        if tool_call.interaction_id is None:
-            return False
-        interaction = self._select_interaction(
-            connection,
-            tool_call.interaction_id,
-            operation=operation,
-        )
-        if (
-            interaction is None
-            or interaction.status is not InteractionStatus.CLOSED
-            or interaction.response is None
-            or interaction.close_reason != "resumed"
-        ):
-            return False
-        response = interaction.response
-        subject = interaction.request.tool_call
-        if (
-            interaction.run_id != tool_call.run_id
-            or interaction.tool_call_id != tool_call.tool_call_id
-            or interaction.step_index != tool_call.step_index
-            or subject.tool_call_id != tool_call.tool_call_id
-            or subject.tool_name != tool_call.tool_name
-            or subject.arguments != tool_call.arguments
-            or subject.fingerprint != tool_call.fingerprint
-        ):
-            return False
-        if isinstance(response, QuestionInteractionResponse):
-            expected = ToolResult(
-                tool_use_id=subject.tool_call_id,
-                tool_name=subject.tool_name,
-                content=[TextBlock(text=response.answer)],
-                data={"answer": response.answer},
-            )
-            return result == expected
-        if not isinstance(response, PermissionInteractionResponse) or response.decision != "reject":
-            return False
-        expected = ToolResult(
-            tool_use_id=subject.tool_call_id,
-            tool_name=subject.tool_name,
-            is_error=True,
-            error=ToolErrorInfo(
-                code="USER_REJECTED",
-                message="用户拒绝了工具调用",
-            ),
-        )
-        return result == expected
-
     def _request_cancellation(
         self,
         connection: sqlite3.Connection,
@@ -2696,11 +2282,7 @@ class SQLiteStore:
         run = self._require_run(connection, command.run_id, operation=operation)
         if run.phase is RunPhase.TERMINAL:
             raise IrisRunStateError("terminal run 不接受 cancellation request")
-        if run.phase is RunPhase.ACTIVE:
-            if command.activation_id != run.current_activation_id:
-                raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
-        elif command.activation_id is not None:
-            raise IrisRunConflictError("waiting run 不应携带 activation fence")
+        validate_fence(run, command.activation_id)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         interaction = (
             self._require_interaction(connection, run.pending_interaction_id, operation=operation)
@@ -2716,24 +2298,8 @@ class SQLiteStore:
                     result=project_result(run, interaction) if interaction is not None else None,
                 )
             raise IrisRunConflictError("cancellation 已由其他 command 请求", run_id=run.run_id)
-        self._require_revision(run, command.expected_run_revision)
-        sequence = run.last_event_sequence + 1
-        event = _make_event(
-            run,
-            RunEventKind.CANCELLATION_REQUESTED,
-            command.now,
-            sequence=sequence,
-            activation_id=command.activation_id,
-            payload={"reason": command.reason},
-        )
-        updated = _replace_run(
-            run,
-            revision=run.revision + 1,
-            cancellation_requested_at=command.now,
-            cancellation_reason=command.reason,
-            last_event_sequence=sequence,
-            updated_at=command.now,
-        )
+        require_revision(run, command.expected_run_revision)
+        updated, event = build_cancellation(run, command)
         self._touch_session(connection, run.session_id, checkpoint.session_revision, command.now)
         self._update_run(connection, run, updated, checkpoint.session_revision)
         self._insert_event(connection, event)
@@ -2752,22 +2318,11 @@ class SQLiteStore:
         """将 active 或 waiting run 增量结算为 terminal。"""
         operation = "finish_run"
         run = self._require_run(connection, command.run_id, operation=operation)
-        self._require_revision(run, command.expected_run_revision)
+        require_revision(run, command.expected_run_revision)
         if run.phase is RunPhase.TERMINAL:
             raise IrisRunStateError("terminal run 不接受进一步 mutation", run_id=run.run_id)
         self._require_lane(connection, run)
-        if run.phase is RunPhase.ACTIVE:
-            if command.activation_id != run.current_activation_id:
-                raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
-        elif command.activation_id is not None:
-            raise IrisRunConflictError("waiting run 不应携带 activation fence")
-        if (
-            command.stop_reason in {RunStopReason.FAILED, RunStopReason.OUTCOME_UNKNOWN}
-            and command.error is None
-        ):
-            raise IrisRunStateError("failed/outcome_unknown finish 必须包含 error")
-        if command.stop_reason is RunStopReason.COMPLETED and command.error is not None:
-            raise IrisRunStateError("completed finish 不能包含 error")
+        validate_finish(run, command)
 
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         current_interaction: HumanInteraction | None = None
@@ -2779,7 +2334,7 @@ class SQLiteStore:
                 operation=operation,
             )
             close_reason = command.interaction_close_reason or command.stop_reason.value
-            interaction = _closed_interaction(current_interaction, command.now, close_reason)
+            interaction = closed_interaction(current_interaction, command.now, close_reason)
         if run.phase is RunPhase.ACTIVE:
             activation = self._require_activation(
                 connection,
@@ -2788,7 +2343,7 @@ class SQLiteStore:
             )
             settled = settle_activation(
                 activation,
-                outcome=_activation_outcome(command.stop_reason),
+                outcome=activation_outcome(command.stop_reason),
                 ended_at=command.now,
             )
         else:
@@ -2801,18 +2356,7 @@ class SQLiteStore:
             operation=operation,
         )
         closure_messages = [message for _, _, message in closures]
-        session_metadata = self._select_session_metadata(
-            connection,
-            run.session_id,
-            operation=operation,
-        )
-        if session_metadata is None:
-            session_metadata = _SessionMetadata(
-                session_id=run.session_id,
-                revision=0,
-                message_count=0,
-                updated_at=None,
-            )
+        session_metadata = self._session_or_empty(connection, run.session_id, operation)
         updated_session_revision: int | None = None
         updated_checkpoint = (
             checkpoint.model_copy(
@@ -2827,42 +2371,12 @@ class SQLiteStore:
             for current_call, updated_call, _ in closures
             if current_call.phase is ToolCallPhase.CLAIMED
         ]
-        sequence = run.last_event_sequence + len(unknown_calls) + 1
-        updated = _replace_run(
+        updated, events = build_finish(
             run,
-            phase=RunPhase.TERMINAL,
-            stop_reason=command.stop_reason,
-            revision=run.revision + 1,
-            usage=add_model_failure_usage(run.usage, command.model_failure_usage),
-            current_activation_id=None,
-            pending_interaction_id=None,
-            assistant_message=command.assistant_message,
-            error=command.error,
-            last_event_sequence=sequence,
-            updated_at=command.now,
-            finished_at=command.now,
-            terminal_session_message_count=session_metadata.message_count + len(closure_messages),
-            terminal_compaction=session_metadata.compaction,
-        )
-        unknown_events = tuple(
-            _make_event(
-                updated,
-                RunEventKind.TOOL_CALL_OUTCOME_UNKNOWN,
-                command.now,
-                sequence=run.last_event_sequence + index,
-                activation_id=unknown_call.claim_activation_id,
-                step_index=unknown_call.step_index,
-                correlation_id=unknown_call.tool_call_id,
-            )
-            for index, (_, unknown_call) in enumerate(unknown_calls, start=1)
-        )
-        terminal_event = _make_event(
-            updated,
-            RunEventKind.RUN_TERMINAL,
-            command.now,
-            sequence=sequence,
-            activation_id=command.activation_id,
-            payload={"stop_reason": command.stop_reason.value},
+            command,
+            [call for _, call in unknown_calls],
+            session_metadata.message_count + len(closure_messages),
+            session_metadata.compaction,
         )
         result = project_result(updated)
 
@@ -2889,14 +2403,14 @@ class SQLiteStore:
             self._update_interaction(connection, current_interaction, interaction)
         for current_call, unknown_call in unknown_calls:
             self._update_tool_call(connection, current_call, unknown_call)
-        for event in (*unknown_events, terminal_event):
+        for event in events:
             self._insert_event(connection, event)
         return RunCommit(
             run=updated,
             session_revision=updated_session_revision,
             checkpoint=updated_checkpoint,
             interaction=interaction,
-            events=(*unknown_events, terminal_event),
+            events=events,
             result=result,
         )
 
@@ -2908,11 +2422,7 @@ class SQLiteStore:
         """原子接管 safe/unknown 的新 fence，或完成已知正常结果。"""
         operation = "recover_active_run"
         run = self._require_run(connection, command.run_id, operation=operation)
-        self._require_revision(run, command.expected_run_revision)
-        if run.phase is not RunPhase.ACTIVE:
-            raise IrisRunStateError("只有 active run 可以执行 active recovery")
-        if run.current_activation_id != command.expected_activation_id:
-            raise IrisRunConflictError("activation fence 已变化", run_id=run.run_id)
+        validate_recovery(run, command)
         checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
         if checkpoint.sequence != command.expected_checkpoint_sequence:
             raise IrisRunConflictError("checkpoint sequence 已变化", run_id=run.run_id)
@@ -2921,113 +2431,39 @@ class SQLiteStore:
             command.expected_activation_id,
             operation=operation,
         )
-        claimed = self._select_claimed_tool_calls(
-            connection,
-            run.run_id,
-            operation=operation,
+        claimed = self._ordered_tool_calls(
+            connection, run.run_id, operation, phases=(ToolCallPhase.CLAIMED,)
         )
-        if command.recovery_disposition is RecoveryDisposition.RESUME and claimed:
-            raise IrisRunRecoveryError(
-                "safe recovery 不能重放 unresolved durable claim",
-                run_id=run.run_id,
-            )
-        if command.recovery_disposition is RecoveryDisposition.OUTCOME_UNKNOWN and not claimed:
-            raise IrisRunRecoveryError(
-                "outcome_unknown recovery 缺少 unresolved durable claim", run_id=run.run_id
-            )
-        abandoned_outcome = (
-            ActivationOutcome.OUTCOME_UNKNOWN
-            if command.recovery_disposition is RecoveryDisposition.OUTCOME_UNKNOWN
-            else ActivationOutcome.RECOVERED
-        )
-        abandoned = abandon_activation(
-            activation,
-            outcome=abandoned_outcome,
-            ended_at=command.now,
-        )
-        first_sequence = run.last_event_sequence + 1
-        abandoned_event = _make_event(
-            run,
-            RunEventKind.ACTIVATION_ABANDONED,
-            command.now,
-            sequence=first_sequence,
-            activation_id=activation.activation_id,
-        )
+        abandoned, abandoned_event = build_abandonment(run, activation, command, bool(claimed))
 
-        terminal_closures = (
-            self._terminal_tool_closures(
-                connection,
-                run,
-                command.now,
-                operation=operation,
-            )
-            if command.recovery_disposition is RecoveryDisposition.FINALIZE
-            else []
-        )
-        closure_messages = [message for _, _, message in terminal_closures]
-        session_metadata: _SessionMetadata | None = None
         updated_session_revision: int | None = None
-        terminal_session_message_count: int | None = None
-        terminal_compaction: SessionCompaction | None = None
-        terminal_checkpoint = checkpoint
-        if command.recovery_disposition is RecoveryDisposition.FINALIZE:
-            session_metadata = self._select_session_metadata(
-                connection,
-                run.session_id,
-                operation=operation,
-            )
-            if session_metadata is None:
-                session_metadata = _SessionMetadata(
-                    session_id=run.session_id,
-                    revision=0,
-                    message_count=0,
-                    updated_at=None,
-                )
-            terminal_session_message_count = session_metadata.message_count + len(closure_messages)
-            terminal_compaction = session_metadata.compaction
-            if closure_messages:
-                terminal_checkpoint = checkpoint.model_copy(
-                    deep=True,
-                    update={"session_revision": session_metadata.revision + 1},
-                )
         activation_next: ActivationRecord | None = None
-        rebound: RunCheckpoint | None = None
-        delete_lane = False
         if command.recovery_disposition is RecoveryDisposition.FINALIZE:
-            if claimed:
-                raise IrisRunRecoveryError(
-                    "outcome-ready recovery 不能忽略 unresolved durable claim",
-                    run_id=run.run_id,
-                )
-            if checkpoint.resumability is not CheckpointResumability.OUTCOME_READY:
-                raise IrisRunRecoveryError(
-                    "finalize recovery 需要 outcome-ready checkpoint",
-                    run_id=run.run_id,
-                )
-            terminal_sequence = first_sequence + 1
-            updated = _replace_run(
-                run,
-                phase=RunPhase.TERMINAL,
-                stop_reason=RunStopReason.COMPLETED,
-                revision=run.revision + 1,
-                current_activation_id=None,
-                last_event_sequence=terminal_sequence,
-                updated_at=command.now,
-                finished_at=command.now,
-                terminal_session_message_count=terminal_session_message_count,
-                terminal_compaction=terminal_compaction,
+            closures = self._terminal_tool_closures(
+                connection, run, command.now, operation=operation
             )
-            terminal_event = _make_event(
-                updated,
-                RunEventKind.RUN_TERMINAL,
-                command.now,
-                sequence=terminal_sequence,
-                payload={"stop_reason": RunStopReason.COMPLETED.value},
+            closure_messages = [message for _, _, message in closures]
+            session = self._session_or_empty(connection, run.session_id, operation)
+            output_checkpoint = checkpoint
+            if closure_messages:
+                output_checkpoint = checkpoint.model_copy(
+                    deep=True, update={"session_revision": session.revision + 1}
+                )
+            updated, terminal_event = finalize_recovery(
+                run,
+                checkpoint,
+                command,
+                bool(claimed),
+                session.message_count + len(closure_messages),
+                session.compaction,
             )
             events = (abandoned_event, terminal_event)
             result = project_result(updated)
-            output_checkpoint = terminal_checkpoint
-            delete_lane = True
+            if closure_messages:
+                updated_session_revision = self._update_session(
+                    connection, session, closure_messages, command.now
+                )
+                self._update_checkpoint(connection, checkpoint, output_checkpoint, command.now)
         else:
             new_activation_id = cast(str, command.new_activation_id)
             if (
@@ -3042,59 +2478,17 @@ class SQLiteStore:
                     "activation_id 已存在",
                     activation_id=new_activation_id,
                 )
-            row = connection.execute(
-                """SELECT COALESCE(MAX(ordinal), 0) AS max_ordinal
-                FROM run_activations WHERE run_id = ?""",
-                (run.run_id,),
-            ).fetchone()
-            activation_next = ActivationRecord(
-                activation_id=new_activation_id,
-                run_id=run.run_id,
-                ordinal=int(row["max_ordinal"]) + 1,
-                kind=ActivationKind.RECOVER,
-                status=ActivationStatus.ACTIVE,
-                started_at=command.now,
-            )
-            rebound = checkpoint.model_copy(
-                update={
-                    "sequence": checkpoint.sequence + 1,
-                    "activation_id": activation_next.activation_id,
-                    "resumability": (
-                        CheckpointResumability.BLOCKED_UNKNOWN
-                        if command.recovery_disposition is RecoveryDisposition.OUTCOME_UNKNOWN
-                        else CheckpointResumability.SAFE
-                    ),
-                }
-            )
-            start_sequence = first_sequence + 1
-            updated = _replace_run(
+            updated, activation_next, output_checkpoint, start_event = restart_recovery(
                 run,
-                revision=run.revision + 1,
-                current_activation_id=activation_next.activation_id,
-                checkpoint_sequence=rebound.sequence,
-                last_event_sequence=start_sequence,
-                updated_at=command.now,
-            )
-            start_event = _make_event(
-                updated,
-                RunEventKind.ACTIVATION_STARTED,
-                command.now,
-                sequence=start_sequence,
-                activation_id=activation_next.activation_id,
+                checkpoint,
+                command,
+                new_activation_id,
+                self._next_ordinal(connection, run.run_id),
             )
             events = (abandoned_event, start_event)
             result = None
-            output_checkpoint = rebound
 
-        if closure_messages and session_metadata is not None:
-            updated_session_revision = self._update_session(
-                connection,
-                session_metadata,
-                closure_messages,
-                command.now,
-            )
-            self._update_checkpoint(connection, checkpoint, terminal_checkpoint, command.now)
-        else:
+        if updated_session_revision is None:
             self._touch_session(
                 connection,
                 run.session_id,
@@ -3103,11 +2497,11 @@ class SQLiteStore:
             )
         self._update_run(connection, run, updated, output_checkpoint.session_revision)
         self._update_activation(connection, activation, abandoned)
-        if delete_lane:
+        if activation_next is None:
             self._delete_lane(connection, run, require_match=False)
-        if activation_next is not None and rebound is not None:
+        else:
             self._insert_activation(connection, activation_next)
-            self._update_checkpoint(connection, checkpoint, rebound, command.now)
+            self._update_checkpoint(connection, checkpoint, output_checkpoint, command.now)
         for event in events:
             self._insert_event(connection, event)
         return RunCommit(
@@ -3118,44 +2512,27 @@ class SQLiteStore:
             result=result,
         )
 
-    def _close_interaction(
-        self,
-        connection: sqlite3.Connection,
-        run: RunRecord,
-        now: datetime,
-        reason: str,
-        *,
-        operation: str,
-    ) -> HumanInteraction:
-        """读取并关闭当前 waiting interaction。"""
-        interaction = self._require_interaction(
-            connection,
-            run.pending_interaction_id,
-            operation=operation,
-        )
-        return _closed_interaction(interaction, now, reason)
-
-    def _select_claimed_tool_calls(
+    def _ordered_tool_calls(
         self,
         connection: sqlite3.Connection,
         run_id: str,
-        *,
         operation: str,
+        *,
+        step_index: int | None = None,
+        phases: tuple[ToolCallPhase, ...] = (),
     ) -> list[RunToolCallRecord]:
-        """只读取目标 run 的 unresolved durable claims。"""
+        """在当前事务按步骤和序号读取指定范围内的工具事实。"""
+        query = "SELECT * FROM run_tool_calls WHERE run_id = ?"
+        params: list[object] = [run_id]
+        if step_index is not None:
+            query += " AND step_index = ?"
+            params.append(step_index)
+        if phases:
+            query += " AND phase IN (" + ", ".join("?" for _ in phases) + ")"
+            params.extend(phase.value for phase in phases)
         return [
-            _decode_row(
-                _row_to_tool_call,
-                row,
-                path=self.path,
-                operation=operation,
-            )
-            for row in connection.execute(
-                """SELECT * FROM run_tool_calls
-                WHERE run_id = ? AND phase = 'claimed'
-                ORDER BY step_index, ordinal""",
-                (run_id,),
-            )
+            _decode_row(_row_to_tool_call, row, path=self.path, operation=operation)
+            for row in connection.execute(query + " ORDER BY step_index, ordinal", params)
         ]
 
     def _terminal_tool_closures(
@@ -3167,23 +2544,13 @@ class SQLiteStore:
         operation: str,
     ) -> list[tuple[RunToolCallRecord, RunToolCallRecord, Msg]]:
         """构造当前 run 所有未闭合 tool call 的 fact/message。"""
-        return [
-            (record, *build_terminal_tool_closure(record, now=now))
-            for record in (
-                _decode_row(
-                    _row_to_tool_call,
-                    row,
-                    path=self.path,
-                    operation=operation,
-                )
-                for row in connection.execute(
-                    """SELECT * FROM run_tool_calls
-                    WHERE run_id = ? AND phase IN ('prepared', 'claimed')
-                    ORDER BY step_index, ordinal""",
-                    (run.run_id,),
-                )
-            )
-        ]
+        records = self._ordered_tool_calls(
+            connection,
+            run.run_id,
+            operation,
+            phases=(ToolCallPhase.PREPARED, ToolCallPhase.CLAIMED),
+        )
+        return [(record, *build_terminal_tool_closure(record, now=now)) for record in records]
 
     def _create_run(
         self,
@@ -3227,47 +2594,8 @@ class SQLiteStore:
             message_count=0,
             updated_at=None,
         )
-        if command.initial_checkpoint.session_revision != session.revision:
-            raise IrisRunConflictError(
-                "initial checkpoint session revision 不匹配",
-                expected=session.revision,
-                actual=command.initial_checkpoint.session_revision,
-            )
-
-        activation = ActivationRecord(
-            activation_id=command.start_activation_id,
-            run_id=run_id,
-            ordinal=1,
-            kind=ActivationKind.START,
-            status=ActivationStatus.ACTIVE,
-            started_at=command.now,
-        )
-        run = RunRecord(
-            run_id=run_id,
-            session_id=command.request.session_id,
-            agent_id=command.agent_id,
-            request=command.request,
-            options=command.options,
-            initial_session_message_count=session.message_count,
-            phase=RunPhase.ACTIVE,
-            revision=1,
-            current_activation_id=command.start_activation_id,
-            usage=RunUsage(),
-            checkpoint_sequence=1,
-            last_event_sequence=2,
-            created_at=command.now,
-            started_at=command.now,
-            updated_at=command.now,
-        )
-        events = (
-            _make_event(run, RunEventKind.RUN_STARTED, command.now, sequence=1),
-            _make_event(
-                run,
-                RunEventKind.ACTIVATION_STARTED,
-                command.now,
-                sequence=2,
-                activation_id=activation.activation_id,
-            ),
+        run, activation, events = build_initial_run(
+            command, session.revision, session.message_count
         )
         self._persist_create_session(connection, session, stored_session, command.now)
         self._insert_run(connection, run, session.revision)
@@ -3340,6 +2668,19 @@ class SQLiteStore:
                 session_id=session_id,
                 expected=expected_revision,
             )
+
+    def _apply_message_delta(
+        self,
+        connection: sqlite3.Connection,
+        session: _SessionMetadata,
+        delta: list[Msg],
+        now: datetime,
+    ) -> int | None:
+        """仅在追加消息时返回新版本，空增量仍按原版本更新会话时间。"""
+        if delta:
+            return self._update_session(connection, session, delta, now)
+        self._touch_session(connection, session.session_id, session.revision, now)
+        return None
 
     def _update_session(
         self,
@@ -3459,7 +2800,7 @@ class SQLiteStore:
                 activation.ordinal,
                 activation.kind.value,
                 activation.status.value,
-                _stored_activation_outcome(activation),
+                _storedactivation_outcome(activation),
                 activation.started_at.isoformat(),
                 _iso(activation.ended_at),
             ),
@@ -3481,7 +2822,7 @@ class SQLiteStore:
                 updated.ordinal,
                 updated.kind.value,
                 updated.status.value,
-                _stored_activation_outcome(updated),
+                _storedactivation_outcome(updated),
                 updated.started_at.isoformat(),
                 _iso(updated.ended_at),
                 current.activation_id,
@@ -3634,38 +2975,6 @@ class SQLiteStore:
                 interaction_id=current.interaction_id,
             )
 
-    def _validate_prepared_calls(
-        self,
-        connection: sqlite3.Connection,
-        run: RunRecord,
-        calls: list[RunToolCallRecord],
-        *,
-        operation: str,
-    ) -> list[RunToolCallRecord]:
-        """校验本批 prepared tool identity 与数据库唯一性。"""
-        identities: set[str] = set()
-        result: list[RunToolCallRecord] = []
-        for tool_call in calls:
-            if tool_call.run_id != run.run_id or tool_call.phase is not ToolCallPhase.PREPARED:
-                raise IrisRunStateError("prepared tool call 的 run/phase 不一致")
-            if (
-                tool_call.tool_call_id in identities
-                or self._select_tool_call(
-                    connection,
-                    run.run_id,
-                    tool_call.tool_call_id,
-                    operation=operation,
-                )
-                is not None
-            ):
-                raise IrisRunConflictError(
-                    "tool_call_id 已存在",
-                    tool_call_id=tool_call.tool_call_id,
-                )
-            identities.add(tool_call.tool_call_id)
-            result.append(deepcopy(tool_call))
-        return result
-
     def _delete_lane(
         self,
         connection: sqlite3.Connection,
@@ -3703,14 +3012,26 @@ class SQLiteStore:
                     result = reader(connection)
                     connection.commit()
                     return result
-            except IrisRunPersistenceError:
-                raise
             except sqlite3.Error as exc:
                 raise IrisRunPersistenceError(
                     "lifecycle SQLite read 失败",
                     path=str(self.path),
                     operation=operation,
                 ) from exc
+
+    def _fetch_optional[T](
+        self,
+        connection: sqlite3.Connection,
+        query: str,
+        params: tuple[object, ...],
+        factory: Callable[[sqlite3.Row], T],
+        operation: str,
+    ) -> T | None:
+        """读取可缺失的单行并在当前操作的持久化边界解码。"""
+        row = connection.execute(query, params).fetchone()
+        return (
+            None if row is None else _decode_row(factory, row, path=self.path, operation=operation)
+        )
 
     def _select_run(
         self,
@@ -3719,13 +3040,13 @@ class SQLiteStore:
         *,
         operation: str,
     ) -> RunRecord | None:
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             "SELECT * FROM agent_runs WHERE run_id = ?",
             (run_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return _decode_row(_row_to_run, row, path=self.path, operation=operation)
+            _row_to_run,
+            operation,
+        )
 
     def _select_session(
         self,
@@ -3808,19 +3129,14 @@ class SQLiteStore:
         operation: str,
     ) -> _SessionMetadata | None:
         """只读取 session CAS metadata、更新时间与直接来源。"""
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             """SELECT session_id, revision, message_count, updated_at, forked_from_run_id,
                 compaction_json, context_window_json
             FROM sessions WHERE session_id = ?""",
             (session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return _decode_row(
             _row_to_session_metadata,
-            row,
-            path=self.path,
-            operation=operation,
+            operation,
         )
 
     def _select_activation(
@@ -3832,13 +3148,13 @@ class SQLiteStore:
     ) -> ActivationRecord | None:
         if activation_id is None:
             return None
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             "SELECT * FROM run_activations WHERE activation_id = ?",
             (activation_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return _decode_row(_row_to_activation, row, path=self.path, operation=operation)
+            _row_to_activation,
+            operation,
+        )
 
     def _select_checkpoint(
         self,
@@ -3847,13 +3163,13 @@ class SQLiteStore:
         *,
         operation: str,
     ) -> RunCheckpoint | None:
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             "SELECT * FROM run_checkpoints WHERE run_id = ?",
             (run_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return _decode_row(_row_to_checkpoint, row, path=self.path, operation=operation)
+            _row_to_checkpoint,
+            operation,
+        )
 
     def _select_tool_call(
         self,
@@ -3863,14 +3179,14 @@ class SQLiteStore:
         *,
         operation: str,
     ) -> RunToolCallRecord | None:
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             """SELECT * FROM run_tool_calls
             WHERE run_id = ? AND tool_call_id = ?""",
             (run_id, tool_call_id),
-        ).fetchone()
-        if row is None:
-            return None
-        return _decode_row(_row_to_tool_call, row, path=self.path, operation=operation)
+            _row_to_tool_call,
+            operation,
+        )
 
     def _select_interaction(
         self,
@@ -3881,13 +3197,13 @@ class SQLiteStore:
     ) -> HumanInteraction | None:
         if interaction_id is None:
             return None
-        row = connection.execute(
+        return self._fetch_optional(
+            connection,
             "SELECT * FROM run_interactions WHERE interaction_id = ?",
             (interaction_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return _decode_row(_row_to_interaction, row, path=self.path, operation=operation)
+            _row_to_interaction,
+            operation,
+        )
 
 
 def _execute(
@@ -3990,12 +3306,12 @@ def _row_to_session_metadata(row: sqlite3.Row) -> _SessionMetadata:
         updated_at=row["updated_at"],
         forked_from_run_id=row["forked_from_run_id"],
         compaction=(
-            SessionCompaction.model_validate(_load_json(row["compaction_json"]))
+            SessionCompaction.model_validate(json.loads(row["compaction_json"]))
             if row["compaction_json"] is not None
             else None
         ),
         context_window=(
-            SessionContextWindow.model_validate(_load_json(row["context_window_json"]))
+            SessionContextWindow.model_validate(json.loads(row["context_window_json"]))
             if row["context_window_json"] is not None
             else None
         ),
@@ -4025,8 +3341,8 @@ def _row_to_run(row: sqlite3.Row) -> RunRecord:
         run_id=row["run_id"],
         session_id=row["session_id"],
         agent_id=row["agent_id"],
-        request=AgentRunRequest.model_validate(_load_json(row["request_json"])),
-        options=AgentRunOptions.model_validate(_load_json(row["options_json"])),
+        request=AgentRunRequest.model_validate(json.loads(row["request_json"])),
+        options=AgentRunOptions.model_validate(json.loads(row["options_json"])),
         initial_session_message_count=row["initial_session_message_count"],
         phase=row["phase"],
         stop_reason=row["stop_reason"],
@@ -4035,10 +3351,10 @@ def _row_to_run(row: sqlite3.Row) -> RunRecord:
         pending_interaction_id=row["pending_interaction_id"],
         cancellation_requested_at=row["cancellation_requested_at"],
         cancellation_reason=row["cancellation_reason"],
-        usage=RunUsage.model_validate(_load_json(row["usage_json"])),
+        usage=RunUsage.model_validate(json.loads(row["usage_json"])),
         assistant_message=_load_message(row["assistant_message_json"]),
         error=(
-            RunErrorInfo.model_validate(_load_json(row["error_json"]))
+            RunErrorInfo.model_validate(json.loads(row["error_json"]))
             if row["error_json"] is not None
             else None
         ),
@@ -4050,7 +3366,7 @@ def _row_to_run(row: sqlite3.Row) -> RunRecord:
         finished_at=row["finished_at"],
         terminal_session_message_count=row["terminal_session_message_count"],
         terminal_compaction=(
-            SessionCompaction.model_validate(_load_json(row["terminal_compaction_json"]))
+            SessionCompaction.model_validate(json.loads(row["terminal_compaction_json"]))
             if row["terminal_compaction_json"] is not None
             else None
         ),
@@ -4091,7 +3407,7 @@ def _row_to_checkpoint(row: sqlite3.Row) -> RunCheckpoint:
         sequence=row["sequence"],
         activation_id=row["activation_id"],
         checkpoint_version=row["checkpoint_version"],
-        engine_cursor=_load_json(row["cursor_json"]),
+        engine_cursor=json.loads(row["cursor_json"]),
         session_revision=row["session_revision"],
         model_steps_reserved=row["model_steps_reserved"],
         model_steps_committed=row["model_steps_committed"],
@@ -4106,13 +3422,13 @@ def _row_to_tool_call(row: sqlite3.Row) -> RunToolCallRecord:
         step_index=row["step_index"],
         ordinal=row["ordinal"],
         tool_name=row["tool_name"],
-        arguments=_load_json(row["arguments_json"]),
+        arguments=json.loads(row["arguments_json"]),
         fingerprint=row["fingerprint"],
         interaction_id=row["interaction_id"],
         phase=row["phase"],
         claim_activation_id=row["claim_activation_id"],
         result=(
-            ToolResult.model_validate(_load_json(row["result_json"]))
+            ToolResult.model_validate(json.loads(row["result_json"]))
             if row["result_json"] is not None
             else None
         ),
@@ -4126,7 +3442,7 @@ def _row_to_tool_call(row: sqlite3.Row) -> RunToolCallRecord:
 
 def _row_to_interaction(row: sqlite3.Row) -> HumanInteraction:
     response = (
-        _RESPONSE_ADAPTER.validate_python(_load_json(row["response_json"]))
+        _RESPONSE_ADAPTER.validate_python(json.loads(row["response_json"]))
         if row["response_json"] is not None
         else None
     )
@@ -4137,7 +3453,7 @@ def _row_to_interaction(row: sqlite3.Row) -> HumanInteraction:
         step_index=row["step_index"],
         tool_call_id=row["tool_call_id"],
         status=row["status"],
-        request=HumanInteractionRequest.model_validate(_load_json(row["request_json"])),
+        request=HumanInteractionRequest.model_validate(json.loads(row["request_json"])),
         response=response,
         version=row["version"],
         expires_at=row["expires_at"],
@@ -4158,7 +3474,7 @@ def _row_to_event(row: sqlite3.Row) -> RunEvent:
         activation_id=row["activation_id"],
         step_index=row["step_index"],
         correlation_id=row["correlation_id"],
-        payload=_load_json(row["payload_json"]),
+        payload=json.loads(row["payload_json"]),
     )
 
 
@@ -4286,98 +3602,7 @@ def _event_values(event: RunEvent) -> tuple[object, ...]:
     )
 
 
-def _make_event(
-    run: RunRecord,
-    kind: RunEventKind,
-    occurred_at: datetime,
-    *,
-    sequence: int,
-    activation_id: str | None = None,
-    step_index: int | None = None,
-    correlation_id: str | None = None,
-    payload: dict[str, Any] | None = None,
-) -> RunEvent:
-    """构造与 lifecycle mutation 同事务追加的 event。"""
-    return RunEvent(
-        run_id=run.run_id,
-        session_id=run.session_id,
-        sequence=sequence,
-        kind=kind,
-        occurred_at=occurred_at,
-        activation_id=activation_id,
-        step_index=step_index,
-        correlation_id=correlation_id,
-        payload={} if payload is None else payload,
-    )
-
-
-def _replace_run(run: RunRecord, **changes: Any) -> RunRecord:
-    """应用已经过 store delta 检查的字段替换。"""
-    return replace_run(run, **changes)
-
-
-def _validate_checkpoint_replacement(
-    run: RunRecord,
-    current: RunCheckpoint,
-    replacement: RunCheckpoint,
-    activation_id: str,
-    session_revision: int,
-    usage: RunUsage,
-) -> None:
-    """保持 checkpoint identity、sequence 与计数器替换约束。"""
-    if replacement.run_id != run.run_id:
-        raise IrisRunConflictError("checkpoint run identity 不匹配")
-    if replacement.sequence != current.sequence + 1:
-        raise IrisRunConflictError("checkpoint sequence 必须恰好推进一次")
-    if replacement.activation_id != activation_id:
-        raise IrisRunConflictError("checkpoint activation fence 不匹配")
-    if replacement.session_revision != session_revision:
-        raise IrisRunConflictError("checkpoint session revision 不匹配")
-    if replacement.model_steps_reserved != usage.model_steps_reserved:
-        raise IrisRunConflictError("checkpoint reserved counter 不匹配")
-    if replacement.model_steps_committed != usage.model_steps_committed:
-        raise IrisRunConflictError("checkpoint committed counter 不匹配")
-
-
-def _validate_pending_interaction(run: RunRecord, interaction: HumanInteraction) -> None:
-    """校验 suspend command 的 pending interaction identity。"""
-    if interaction.run_id != run.run_id or interaction.session_id != run.session_id:
-        raise IrisRunConflictError("interaction run/session identity 不匹配")
-    if interaction.status is not InteractionStatus.PENDING:
-        raise IrisRunStateError("suspend command 必须包含 pending interaction")
-    if interaction.response is not None:
-        raise IrisRunStateError("pending interaction 不能包含 response")
-
-
-def _closed_interaction(
-    interaction: HumanInteraction,
-    now: datetime,
-    reason: str,
-) -> HumanInteraction:
-    """构造当前 open interaction 的 closed replacement。"""
-    if interaction.status not in {InteractionStatus.PENDING, InteractionStatus.RESOLVED}:
-        raise IrisRunStateError("run 当前 interaction 已关闭")
-    return interaction.model_copy(
-        deep=True,
-        update={
-            "status": InteractionStatus.CLOSED,
-            "version": interaction.version + 1,
-            "closed_at": now,
-            "close_reason": reason,
-        },
-    )
-
-
-def _activation_outcome(stop_reason: RunStopReason) -> ActivationOutcome:
-    """把 terminal stop reason 映射为 activation settlement outcome。"""
-    return {
-        RunStopReason.COMPLETED: ActivationOutcome.COMPLETED,
-        RunStopReason.CANCELLED: ActivationOutcome.CANCELLED,
-        RunStopReason.OUTCOME_UNKNOWN: ActivationOutcome.OUTCOME_UNKNOWN,
-    }.get(stop_reason, ActivationOutcome.FAILED)
-
-
-def _stored_activation_outcome(activation: ActivationRecord) -> str | None:
+def _storedactivation_outcome(activation: ActivationRecord) -> str | None:
     return activation.outcome.value if activation.outcome is not None else None
 
 
@@ -4433,12 +3658,8 @@ def _dump_json(value: object) -> str:
     )
 
 
-def _load_json(value: str) -> Any:
-    return json.loads(value)
-
-
 def _load_message(value: str | None) -> Msg | None:
-    return None if value is None else Msg.from_dict(_load_json(value))
+    return None if value is None else Msg.from_dict(json.loads(value))
 
 
 def _iso(value: datetime | None) -> str | None:

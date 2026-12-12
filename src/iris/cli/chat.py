@@ -59,6 +59,7 @@ from ..prompts import PromptSource
 from ..providers import create_provider_client
 from ..runtime import RuntimeStreamEvent
 from ..todo import TodoStatus
+from ..todo.context import TODO_MARKERS
 
 # endregion
 
@@ -365,9 +366,6 @@ def run_chat_loop(
                 continue
             if user_input.startswith("/follow-up "):
                 follow_up = user_input.removeprefix("/follow-up ").strip()
-                if not follow_up:
-                    write_output("用法：/follow-up <消息>")
-                    continue
                 host.submit(follow_up, mode="follow_up")
                 continue
             if user_input.startswith("/"):
@@ -515,9 +513,9 @@ class _ChatSessionHost:
         self._error_func = error_func
         self._thread = threading.Thread(target=self._run, name="iris-chat-host")
         self._ready = threading.Event()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._stop: asyncio.Event | None = None
-        self._manager: SessionManager | None = None
+        self._loop: asyncio.AbstractEventLoop
+        self._stop: asyncio.Event
+        self._manager: SessionManager
         self._pending_interaction: HumanInteraction | None = None
         self._close_reason: str | None = None
         self._exit_code: int | None = None
@@ -558,10 +556,8 @@ class _ChatSessionHost:
         """停止 admission 并等待当前 run 结算后结束后台线程。"""
         if not self._thread.is_alive():
             return
-        loop = self._require_loop()
-        stop = self._require_stop()
         self._close_reason = reason
-        loop.call_soon_threadsafe(stop.set)
+        self._loop.call_soon_threadsafe(self._stop.set)
         self._thread.join()
         if self._thread_error is not None:
             raise self._thread_error
@@ -629,9 +625,8 @@ class _ChatSessionHost:
         mode: Literal["follow_up"] | None,
     ) -> None:
         """按当前 host 状态路由一行输入。"""
-        manager = self._require_manager()
         if mode == "follow_up":
-            await manager.submit(
+            await self._manager.submit(
                 input,
                 mode="follow_up",
                 options=self._run_options(),
@@ -648,7 +643,7 @@ class _ChatSessionHost:
                 return
             interaction = self._pending_interaction
             self._pending_interaction = None
-            await manager.admit_resume(
+            await self._manager.admit_resume(
                 interaction_id=interaction.interaction_id,
                 response=response,
             )
@@ -656,7 +651,7 @@ class _ChatSessionHost:
 
         if not input.strip():
             return
-        await manager.submit(
+        await self._manager.submit(
             input,
             mode="auto",
             options=self._run_options(),
@@ -664,7 +659,7 @@ class _ChatSessionHost:
 
     async def _consume_events(self) -> None:
         """消费 mixed stream，显示结果及仍待响应的交互。"""
-        async for event in self._require_manager().events():
+        async for event in self._manager.events():
             if isinstance(event, SubmissionEvent):
                 continue
             if isinstance(event, GoalChanged):
@@ -720,13 +715,8 @@ class _ChatSessionHost:
             lines = ["暂无待办", f"文件: {snapshot.path}"]
         else:
             completed = sum(item.status is TodoStatus.COMPLETED for item in snapshot.items)
-            markers = {
-                TodoStatus.PENDING: " ",
-                TodoStatus.IN_PROGRESS: "-",
-                TodoStatus.COMPLETED: "x",
-            }
             lines = [f"Todo: {completed}/{len(snapshot.items)} 已完成", f"文件: {snapshot.path}"]
-            lines.extend(f"[{markers[item.status]}] {item.content}" for item in snapshot.items)
+            lines.extend(f"[{TODO_MARKERS[item.status]}] {item.content}" for item in snapshot.items)
         self._output_func("\n".join(lines))
 
     async def _goal_command(self, text: str) -> None:
@@ -735,7 +725,7 @@ class _ChatSessionHost:
         if command is None:
             self._output_func(_GOAL_USAGE)
             return
-        goal = self._require_manager().goal
+        goal = self._manager.goal
         if goal is None:
             self._output_func("Goal 未启用：请在 agent.yaml 设置 goal.enabled: true 后重建 Agent。")
             return
@@ -802,7 +792,7 @@ class _ChatSessionHost:
 
     def _call[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
         """在 manager event loop 中执行 coroutine，并同步返回结果。"""
-        future = asyncio.run_coroutine_threadsafe(coroutine, self._require_loop())
+        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
         return future.result()
 
     def _run_options(self) -> AgentRunOptions:
@@ -811,21 +801,6 @@ class _ChatSessionHost:
             limits=RunLimits(max_model_steps=self._options.max_steps),
             runtime=RuntimeExecutionOptions(include_tools=self._options.include_tools),
         )
-
-    def _require_loop(self) -> asyncio.AbstractEventLoop:
-        """返回已启动的后台 event loop。"""
-        assert self._loop is not None
-        return self._loop
-
-    def _require_stop(self) -> asyncio.Event:
-        """返回已启动的 stop signal。"""
-        assert self._stop is not None
-        return self._stop
-
-    def _require_manager(self) -> SessionManager:
-        """返回已启动的 session manager。"""
-        assert self._manager is not None
-        return self._manager
 
     # endregion
 

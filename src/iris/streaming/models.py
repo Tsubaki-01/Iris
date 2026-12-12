@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -123,6 +124,12 @@ class SubscriptionTerminal(_FrozenWireModel):
 type LiveStreamItem = LiveEnvelope | ReplayGap | SubscriptionTerminal
 
 
+def _validate_scope(cursor: LiveCursor | None, scope: LiveScope, scope_id: str, owner: str) -> None:
+    """校验订阅游标与本次请求的范围一致。"""
+    if cursor is not None and (cursor.scope != scope or cursor.scope_id != scope_id):
+        raise ValueError(f"cursor 必须与 {owner} scope 和 scope_id 一致")
+
+
 class LiveSubscriptionRequest(_FrozenWireModel):
     """创建 run/session live subscription 的边界请求。"""
 
@@ -132,10 +139,7 @@ class LiveSubscriptionRequest(_FrozenWireModel):
 
     @model_validator(mode="after")
     def _validate_cursor_scope(self) -> LiveSubscriptionRequest:
-        if self.cursor is not None and (
-            self.cursor.scope != self.scope or self.cursor.scope_id != self.scope_id
-        ):
-            raise ValueError("cursor 必须与 subscription scope 和 scope_id 一致")
+        _validate_scope(self.cursor, self.scope, self.scope_id, "subscription")
         return self
 
 
@@ -149,6 +153,11 @@ def _require_unique_durable_cursors(
     return cursors
 
 
+_DurableCursors = Annotated[
+    tuple[DurableRunCursor, ...], AfterValidator(_require_unique_durable_cursors)
+]
+
+
 class SubscribeCommand(_FrozenWireModel):
     """创建 live subscription 并可附带 durable sync cursors。"""
 
@@ -157,22 +166,11 @@ class SubscribeCommand(_FrozenWireModel):
     scope: LiveScope
     scope_id: _NonEmptyString
     cursor: LiveCursor | None = None
-    durable_cursors: tuple[DurableRunCursor, ...] = ()
-
-    @field_validator("durable_cursors")
-    @classmethod
-    def _validate_durable_cursors(
-        cls,
-        value: tuple[DurableRunCursor, ...],
-    ) -> tuple[DurableRunCursor, ...]:
-        return _require_unique_durable_cursors(value)
+    durable_cursors: _DurableCursors = ()
 
     @model_validator(mode="after")
     def _validate_cursor_scope(self) -> SubscribeCommand:
-        if self.cursor is not None and (
-            self.cursor.scope != self.scope or self.cursor.scope_id != self.scope_id
-        ):
-            raise ValueError("cursor 必须与 subscribe scope 和 scope_id 一致")
+        _validate_scope(self.cursor, self.scope, self.scope_id, "subscribe")
         return self
 
 
@@ -208,15 +206,7 @@ class SyncCommand(_FrozenWireModel):
 
     kind: Literal["sync"] = "sync"
     request_id: _NonEmptyString
-    cursors: tuple[DurableRunCursor, ...] = ()
-
-    @field_validator("cursors")
-    @classmethod
-    def _validate_cursors(
-        cls,
-        value: tuple[DurableRunCursor, ...],
-    ) -> tuple[DurableRunCursor, ...]:
-        return _require_unique_durable_cursors(value)
+    cursors: _DurableCursors = ()
 
 
 class SnapshotCommand(_FrozenWireModel):

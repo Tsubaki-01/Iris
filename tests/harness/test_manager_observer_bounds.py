@@ -46,6 +46,7 @@ async def _wait_until(predicate: Callable[[], bool]) -> None:
 
 class _ReplayRunner:
     _goal_service = None
+    _recovery = None
 
     def __init__(self, events: list[RunEvent]) -> None:
         self._hook_lifecycle = HookLifecycle(cast(AgentRunner, self))

@@ -11,7 +11,7 @@ Example:
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -38,7 +38,7 @@ from ..message import (
     TextBlock,
     ToolUseBlock,
 )
-from ._stream_utils import close_raw_stream, safe_provider_error
+from ._stream_utils import safe_provider_error
 from ._usage import known_usage, parse_usage
 from .chat_completions import chat_reasoning_field
 
@@ -48,7 +48,6 @@ from .chat_completions import chat_reasoning_field
 # ==========================================
 # region constants
 _AsMapping = Callable[[Any], Mapping[str, Any]]
-_ErrorMapper = Callable[[Exception], IrisProviderError]
 
 # endregion
 
@@ -88,7 +87,6 @@ class ChatCompletionsStreamAccumulator:
         self._scope = scope
         self._as_mapping = as_mapping
         self._next_sequence = 1
-        self._next_block_index = 0
         self._response_id = ""
         self._model = ""
         self._raw_object = ""
@@ -98,7 +96,7 @@ class ChatCompletionsStreamAccumulator:
         self._usage = ModelUsageSnapshot()
         self._usage_known = False
         self._started = False
-        self._terminal_emitted = False
+        self.terminal_emitted = False
         self._semantic_output_emitted = False
         self._blocks: dict[tuple[str, int], _BlockState] = {}
 
@@ -121,7 +119,7 @@ class ChatCompletionsStreamAccumulator:
         Raises:
             IrisProviderStreamProtocolError: chunk shape、顺序或block identity无效。
         """
-        if self._terminal_emitted:
+        if self.terminal_emitted:
             raise IrisProviderStreamProtocolError("provider terminal 后仍收到 chunk")
 
         sequence_before = self._next_sequence
@@ -145,7 +143,7 @@ class ChatCompletionsStreamAccumulator:
         choices = self._choices(chunk)
         usage = self._usage_mapping(chunk)
         if usage is not None:
-            self._usage = self._usage_from_mapping(usage, complete=False)
+            self._usage = self._usage_from_mapping(usage)
             self._usage_known = True
         events: list[ModelStreamEvent] = []
 
@@ -189,7 +187,7 @@ class ChatCompletionsStreamAccumulator:
         Raises:
             IrisProviderStreamInterruptedError: EOF前没有合法finish reason。
         """
-        if self._terminal_emitted:
+        if self.terminal_emitted:
             raise IrisProviderStreamProtocolError("provider terminal 已生成")
         if not self._finish_reason:
             raise IrisProviderStreamInterruptedError("provider stream 在 finish reason 前结束")
@@ -204,7 +202,7 @@ class ChatCompletionsStreamAccumulator:
         events: list[ModelStreamEvent] = [
             ModelUsageUpdated(**self._event_fields(), usage=completed_usage)
         ]
-        self._terminal_emitted = True
+        self.terminal_emitted = True
         events.append(
             ModelResponseCompleted(
                 **self._event_fields(),
@@ -236,9 +234,9 @@ class ChatCompletionsStreamAccumulator:
         Returns:
             不包含raw异常详情的失败事件。
         """
-        if self._terminal_emitted:
+        if self.terminal_emitted:
             raise IrisProviderStreamProtocolError("provider terminal 已生成")
-        self._terminal_emitted = True
+        self.terminal_emitted = True
         return ModelResponseFailed(
             **self._event_fields(),
             error=safe_provider_error(error),
@@ -443,7 +441,7 @@ class ChatCompletionsStreamAccumulator:
     def _complete_blocks(self) -> list[ModelStreamEvent]:
         """按source order完成所有已开始的blocks。"""
         events: list[ModelStreamEvent] = []
-        for state in sorted(self._blocks.values(), key=lambda item: item.block.index):
+        for state in self._blocks.values():
             if state.completed:
                 continue
             if state.block.kind == "tool_call":
@@ -474,8 +472,7 @@ class ChatCompletionsStreamAccumulator:
         tool_call_id: str | None = None,
     ) -> ModelBlockRef:
         """按首次出现顺序分配稳定block identity。"""
-        index = self._next_block_index
-        self._next_block_index += 1
+        index = len(self._blocks)
         stable_block_id = block_id or (
             f"{self._scope.model_stream_id}:block:{self._scope.attempt}:{index}"
         )
@@ -488,7 +485,7 @@ class ChatCompletionsStreamAccumulator:
 
     def _build_response(self) -> LLMResponse:
         """从已完成的块构造响应，复用完成边界解析的工具参数。"""
-        blocks = self._ordered_blocks()
+        blocks = self._blocks.values()
         text = "".join(state.snapshot for state in blocks if state.block.kind == "text")
         reasoning = "".join(state.snapshot for state in blocks if state.block.kind == "thinking")
         content: list[ContentBlock] = [TextBlock(text=text)] if text else []
@@ -518,22 +515,10 @@ class ChatCompletionsStreamAccumulator:
             metadata=metadata,
         )
 
-    def _ordered_blocks(self) -> list[_BlockState]:
-        """返回按source order排列的blocks。"""
-        return sorted(self._blocks.values(), key=lambda item: item.block.index)
-
-    def _usage_from_mapping(
-        self,
-        usage: Mapping[str, Any],
-        *,
-        complete: bool,
-    ) -> ModelUsageSnapshot:
+    def _usage_from_mapping(self, usage: Mapping[str, Any]) -> ModelUsageSnapshot:
         """把provider usage mapping转换为typed snapshot。"""
         try:
-            return ModelUsageSnapshot(
-                **parse_usage(usage, chat_completions=True),
-                complete=complete,
-            )
+            return ModelUsageSnapshot(**parse_usage(usage, chat_completions=True))
         except (TypeError, ValueError) as exc:
             raise IrisProviderStreamProtocolError("usage token字段无效") from exc
 
@@ -554,42 +539,3 @@ class ChatCompletionsStreamAccumulator:
         return fields
 
     # endregion
-
-
-async def _iter_chat_completions_events(
-    raw_stream: AsyncIterator[Any],
-    *,
-    scope: ModelStreamScope,
-    as_mapping: _AsMapping,
-    error_mapper: _ErrorMapper,
-) -> AsyncGenerator[ModelStreamEvent, None]:
-    """消费 LiteLLM Chat Completions 流并产出 Iris 模型事件。
-
-    Args:
-        raw_stream: LiteLLM返回的raw async iterator。
-        scope: 当前provider attempt identity。
-        as_mapping: LiteLLM object转换函数。
-        error_mapper: LiteLLM异常到Iris provider异常的mapper。
-
-    Yields:
-        连续的provider-neutral模型流式事件。
-    """
-    accumulator = ChatCompletionsStreamAccumulator(
-        scope=scope,
-        as_mapping=as_mapping,
-    )
-    try:
-        try:
-            async for raw_chunk in raw_stream:
-                for event in accumulator.feed(raw_chunk):
-                    yield event
-            for event in accumulator.finish():
-                yield event
-        except IrisProviderError as exc:
-            for event in accumulator.failure_events(exc):
-                yield event
-        except Exception as exc:
-            for event in accumulator.failure_events(error_mapper(exc)):
-                yield event
-    finally:
-        await close_raw_stream(raw_stream)

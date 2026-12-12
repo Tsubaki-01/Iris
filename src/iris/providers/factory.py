@@ -136,24 +136,12 @@ def _provider_registry(
 
     for provider, provider_config in get_config().providers.items():
         if provider in BUILTIN_PROVIDER_IDS:
-            registry[provider] = _merge_builtin_provider_config(
-                registry[provider],
-                provider_config,
+            registry[provider] = registry[provider].model_copy(
+                update=provider_config.model_dump(exclude_unset=True)
             )
         elif provider_config.base_url:
             registry[provider] = provider_config
     return registry
-
-
-def _merge_builtin_provider_config(
-    default: ProviderConfig,
-    override: ProviderConfig,
-) -> ProviderConfig:
-    """合并内置 provider 默认配置与用户非 secret override。
-
-    只覆盖用户明确声明的字段，保留当前协议对应的传输 provider 与 endpoint 默认值。
-    """
-    return default.model_copy(update=override.model_dump(exclude_unset=True))
 
 
 def _resolve_api_key(provider: str, explicit_api_key: str | None) -> str:

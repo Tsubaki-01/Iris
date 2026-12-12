@@ -9,10 +9,10 @@ from datetime import datetime
 from typing import cast
 
 from ..exceptions import IrisRunStateError
-from ..lifecycle.history import ForkPoint, ForkPointCursor, ForkPointPage
+from ..lifecycle.history import ForkPoint, ForkPointCursor, ForkPointPage, RunMessageSlice
 from ..lifecycle.models import RunPhase, RunRecord, RunStopReason, SessionContextWindow
 from ..message import ImageBlock
-from ..message.message import data_text
+from ..message.message import Msg, data_text
 
 
 def validate_context_window_initialization(
@@ -51,6 +51,23 @@ def run_message_slice_bounds(
         )
     start = max(after_count, run.initial_session_message_count)
     return start, min(start + limit, end)
+
+
+def build_message_slice(
+    source_id: str, run: RunRecord, start: int, end: int, messages: list[Msg]
+) -> RunMessageSlice:
+    """把已隔离的原文和本次读取的运行边界投影为消息切片。"""
+    return RunMessageSlice(
+        source_id=source_id,
+        run_id=run.run_id,
+        session_id=run.session_id,
+        initial_message_count=run.initial_session_message_count,
+        start_message_count=start,
+        end_message_count=end,
+        terminal_message_count=run.terminal_session_message_count,
+        outcome=run.stop_reason,
+        messages=tuple(messages),
+    )
 
 
 def project_fork_point(run: RunRecord) -> ForkPoint:

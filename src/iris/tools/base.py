@@ -50,14 +50,6 @@ class ToolCapability(StrEnum):
     AGENT = "agent"
 
 
-class ToolExecutionMode(StrEnum):
-    """工具执行模式。"""
-
-    SYNC = "sync"
-    ASYNC = "async"
-    STREAM = "stream"
-
-
 class ToolTimeoutOwner(StrEnum):
     """单工具业务期限由 runtime 包装器或工具自身拥有。"""
 
@@ -117,7 +109,7 @@ class ToolDefinition(BaseModel):
     """
 
     name: str
-    description: str
+    description: str = Field(pattern=r"\S")
     input_schema: dict[str, Any]
     capabilities: set[ToolCapability] = Field(default_factory=set)
     group: str = "core"
@@ -160,29 +152,6 @@ class ToolDefinition(BaseModel):
             raise ValueError("工具名必须以字母或下划线开头")
         if not all(char.isalnum() or char == "_" for char in value):
             raise ValueError("工具名只能包含字母、数字和下划线")
-        return value
-
-    @field_validator("description")
-    @classmethod
-    def _validate_description(cls, value: str) -> str:
-        """校验工具描述非空。
-
-        大模型极度依赖清晰的描述来判断是否调用本工具，因此强制要求有内容。
-
-        Args:
-            value (str): 注入的文本描述。
-
-        Returns:
-            str: 通过后的描述本身。
-
-        Raises:
-            ValueError: 若全是空格或为空则直接阻断实例化。
-
-        Example:
-            doc = _validate_description("Fetch user data")
-        """
-        if not value.strip():
-            raise ValueError("工具描述不能为空")
         return value
 
     @field_validator("input_schema")
@@ -281,39 +250,10 @@ class ToolErrorInfo(BaseModel):
         err = ToolErrorInfo(code="404", message="File not found")
     """
 
-    code: str
-    message: str
+    code: str = Field(min_length=1)
+    message: str = Field(min_length=1)
     retryable: bool = False
     details: dict[str, Any] = Field(default_factory=dict)
-
-    # ==========================================
-    #               Validation Methods
-    # ==========================================
-    # region
-    @field_validator("code", "message")
-    @classmethod
-    def _validate_not_empty(cls, value: str) -> str:
-        """校验错误码和错误信息非空。
-
-        大模型依赖必须存在的描述以便判断错位点，不接受空白结构。
-
-        Args:
-            value (str): 需要赋值被检查字段的字符串本体。
-
-        Returns:
-            str: 判定合法之后的值对象自身。
-
-        Raises:
-            ValueError: 发现字符串没有实际阅读意义或空置时产生。
-
-        Example:
-            val = _validate_not_empty("timeout")
-        """
-        if not value:
-            raise ValueError("工具错误信息不能为空")
-        return value
-
-    # endregion
 
 
 class ToolArtifact(BaseModel):
@@ -696,7 +636,6 @@ class CallableTool(BaseTool):
         if declared_concurrency is not None and not isinstance(declared_concurrency, bool):
             raise IrisToolValidationError("callable concurrency_safe 必须是 bool")
         self._concurrency_safe = declared_concurrency
-        self._input_model = input_model
         decorated_preset = getattr(func, "iris_tool_preset_kwargs", {})
         self.preset_kwargs = dict(preset_kwargs if preset_kwargs is not None else decorated_preset)
         tool_name = name or getattr(func, "iris_tool_name", None) or func.__name__  # ty:ignore[unresolved-attribute]

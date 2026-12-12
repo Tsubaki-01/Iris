@@ -197,9 +197,7 @@ class MaintenanceCoordinator:
             and not self._foreground
             and self._clock_origin is not None
         ):
-            eligible = self._clock_origin + timedelta(
-                seconds=max(resource.ready_at, 0 if pending is not None else self._quiet_until)
-            )
+            eligible = self._clock_origin + timedelta(seconds=self._ready_at(resource))
         return ResourceMaintenanceView(
             resource.resource_ref,
             state,
@@ -304,7 +302,7 @@ class MaintenanceCoordinator:
         if self._active_resource is resource:
             self._cancel_task()
             await asyncio.gather(self._task, return_exceptions=True)
-        self._fail_memory_request(resource, IrisRunStateError("Memory 维护绑定已撤销"))
+        self._fail_request(resource, IrisRunStateError("Memory 维护绑定已撤销"))
         self._schedule()
 
     async def unbind_evolution(self, binding: ProjectEvolutionBinding) -> None:
@@ -329,16 +327,8 @@ class MaintenanceCoordinator:
         resource = self._resources[key]
         if resource.binding.service is not binding.service:
             raise IrisConfigError("主动整理必须使用已绑定的 Memory 服务")
-        if resource.request is None:
-            resource.request = asyncio.get_running_loop().create_future()
-            resource.request.add_done_callback(_consume_request_error)
-            resource.request_id = f"maintenance_request_{uuid4().hex}"
-            resource.ready_at = 0
-        request = resource.request
-        if self._active_resource is not resource:
-            self._wake(resource)
-        self._refresh_snapshot()
-        return await asyncio.shield(request)
+        self._request_cycle(resource)
+        return await asyncio.shield(resource.request)
 
     async def request_project_experience(self, binding: ProjectEvolutionBinding) -> EvolutionResult:
         """合并同项目主动请求，跳过普通 idle；前台、资格和项目锁仍然有效。"""
@@ -346,16 +336,19 @@ class MaintenanceCoordinator:
         project = self._projects[os.path.normcase(str(binding.workspace_root.resolve()))]
         if project.binding.service is not binding.service:
             raise IrisConfigError("主动整理必须使用已绑定的项目经验服务")
-        if project.request is None:
-            project.request = asyncio.get_running_loop().create_future()
-            project.request.add_done_callback(_consume_request_error)
-            project.request_id = f"maintenance_request_{uuid4().hex}"
-            project.ready_at = 0
-        request = project.request
-        if self._active_project is not project:
-            self._wake(project)
+        self._request_cycle(project)
+        return await asyncio.shield(project.request)
+
+    def _request_cycle(self, resource: _MemoryResource | _EvolutionResource) -> None:
+        """同资源请求共用一个 future，正在执行的周期不重复唤醒。"""
+        if resource.request is None:
+            resource.request = asyncio.get_running_loop().create_future()
+            resource.request.add_done_callback(_consume_request_error)
+            resource.request_id = f"maintenance_request_{uuid4().hex}"
+            resource.ready_at = 0
+        if resource is not self._active_resource and resource is not self._active_project:
+            self._wake(resource)
         self._refresh_snapshot()
-        return await asyncio.shield(request)
 
     async def request_revision(
         self,
@@ -473,30 +466,27 @@ class MaintenanceCoordinator:
         if self._evolution_task is not None and not self._evolution_task.cancelling():
             self._evolution_task.cancel()
 
+    def _ready_at(self, resource: _MemoryResource | _EvolutionResource) -> float:
+        """主动请求跳过空闲期，仍遵守资源的重试时间。"""
+        if resource.request is not None or (
+            isinstance(resource, _EvolutionResource) and resource.revision_requests
+        ):
+            return max(resource.ready_at, 0)
+        return max(resource.ready_at, self._quiet_until)
+
     def _schedule(self) -> None:
         """所有资源共享一个 timer；锁忙的资源延迟后轮流再试。"""
         self._refresh_snapshot()
         if self._closed or self._loop is None or self._foreground:
             return
-        ready = (
-            [
-                max(0 if resource.request is not None else self._quiet_until, resource.ready_at)
-                for resource in self._resources.values()
-                if resource.dirty
-            ]
-            if self._task is None
-            else []
-        )
+        ready: list[float] = []
+        if self._task is None:
+            ready.extend(
+                self._ready_at(resource) for resource in self._resources.values() if resource.dirty
+            )
         if self._evolution_task is None:
             ready.extend(
-                max(
-                    project.ready_at,
-                    0
-                    if project.request is not None or project.revision_requests
-                    else self._quiet_until,
-                )
-                for project in self._projects.values()
-                if project.dirty
+                self._ready_at(project) for project in self._projects.values() if project.dirty
             )
         if self._timer is not None:
             self._timer.cancel()
@@ -511,10 +501,7 @@ class MaintenanceCoordinator:
         for offset in range(len(resources)):
             index = (self._next_resource + offset) % len(resources)
             resource = resources[index]
-            ready_at = max(
-                resource.ready_at, 0 if resource.request is not None else self._quiet_until
-            )
-            if resource.dirty and ready_at <= self._loop.time():
+            if resource.dirty and self._ready_at(resource) <= self._loop.time():
                 self._next_resource = (index + 1) % len(resources)
                 self._active_resource = resource
                 resource.dirty = False
@@ -525,13 +512,7 @@ class MaintenanceCoordinator:
         for offset in range(len(projects)):
             index = (self._next_project + offset) % len(projects)
             project = projects[index]
-            ready_at = max(
-                project.ready_at,
-                0
-                if project.request is not None or project.revision_requests
-                else self._quiet_until,
-            )
-            if project.dirty and ready_at <= self._loop.time():
+            if project.dirty and self._ready_at(project) <= self._loop.time():
                 self._next_project = (index + 1) % len(projects)
                 self._active_project = project
                 project.dirty = False
@@ -776,8 +757,10 @@ class MaintenanceCoordinator:
             retryable = await service.ahas_retryable_derived(resource.binding.namespace)
             self._wait_for_learning(resource, has_backlog=bool(readiness.sources) or retryable)
 
-    async def _run_cycle(self, resource: _MemoryResource) -> MemoryCycleResult | None:
-        """有界周期持有 OS 锁，取消后直到真实 worker 排空才释放。"""
+    def _try_acquire_cycle_lock(
+        self, resource: _MemoryResource | _EvolutionResource
+    ) -> FileLock | None:
+        """非阻塞取得资源锁，竞争失败时登记下一次重试。"""
         lock = FileLock(resource.lock_path, timeout=0)
         try:
             lock.acquire()
@@ -787,6 +770,13 @@ class MaintenanceCoordinator:
             resource.ready_at = self._loop.time() + max(self.idle_seconds, 1)
             return None
         resource.lock_waiting = False
+        return lock
+
+    async def _run_cycle(self, resource: _MemoryResource) -> MemoryCycleResult | None:
+        """有界周期持有 OS 锁，取消后直到真实 worker 排空才释放。"""
+        lock = self._try_acquire_cycle_lock(resource)
+        if lock is None:
+            return None
         observed = False
         revision = resource.revision
         try:
@@ -827,9 +817,9 @@ class MaintenanceCoordinator:
         self._active_resource = None
         resource.cycle_id = None
         if task.cancelled():
-            self._fail_memory_request(resource, asyncio.CancelledError())
+            self._fail_request(resource, asyncio.CancelledError())
         elif (error := task.exception()) is not None:
-            self._fail_memory_request(resource, error)
+            self._fail_request(resource, error)
             logger.error("共享 Memory 维护失败", exc_info=error)
         elif (result := task.result()) is not None:
             if result.results:
@@ -844,13 +834,6 @@ class MaintenanceCoordinator:
             resource.probe_only = False
             resource.ready_at = 0
         self._schedule()
-
-    @staticmethod
-    def _fail_memory_request(resource: _MemoryResource, error: BaseException) -> None:
-        if resource.request is not None:
-            resource.request.set_exception(error)
-            resource.request = None
-            resource.request_id = None
 
     async def _prepare_project_scope(
         self, project: _EvolutionResource
@@ -953,15 +936,9 @@ class MaintenanceCoordinator:
 
     async def _run_project_cycle(self, project: _EvolutionResource) -> EvolutionResult | None:
         """一个有界 A 或 B 持项目锁；真实短 IO 排空前不释放该类位置。"""
-        lock = FileLock(project.lock_path, timeout=0)
-        try:
-            lock.acquire()
-        except Timeout:
-            project.dirty = True
-            project.lock_waiting = True
-            project.ready_at = self._loop.time() + max(self.idle_seconds, 1)
+        lock = self._try_acquire_cycle_lock(project)
+        if lock is None:
             return None
-        project.lock_waiting = False
         observed = False
         revision = project.revision
         try:
@@ -1025,12 +1002,12 @@ class MaintenanceCoordinator:
         self._schedule()
 
     @staticmethod
-    def _fail_request(project: _EvolutionResource, error: BaseException) -> None:
+    def _fail_request(resource: _MemoryResource | _EvolutionResource, error: BaseException) -> None:
         """结束主动等待者；调用方取消等待不会取消这份共享 future。"""
-        if project.request is not None:
-            project.request.set_exception(error)
-            project.request = None
-            project.request_id = None
+        if resource.request is not None:
+            resource.request.set_exception(error)
+            resource.request = None
+            resource.request_id = None
 
     @staticmethod
     def _fail_revisions(project: _EvolutionResource, error: BaseException) -> None:
@@ -1058,7 +1035,7 @@ class MaintenanceCoordinator:
         if self._evolution_task is not None:
             await asyncio.gather(self._evolution_task, return_exceptions=True)
         for resource in self._resources.values():
-            self._fail_memory_request(resource, IrisRunStateError("维护协调器已关闭"))
+            self._fail_request(resource, IrisRunStateError("维护协调器已关闭"))
         for project in self._projects.values():
             await project.binding.service.wait_pending_io()
             self._fail_request(project, IrisRunStateError("维护协调器已关闭"))

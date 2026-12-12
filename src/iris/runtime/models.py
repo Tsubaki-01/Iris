@@ -6,9 +6,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from ..command.models import CommandStopReceipt
 from ..exceptions import IrisCommandCleanupError
@@ -34,6 +34,16 @@ class RuntimeActivationOutcome(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"
     FAILED = "failed"
     OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+def _validate_text(value: str, info: ValidationInfo) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError(f"{info.field_name} 不能为空")
+    return normalized
+
+
+_RequiredText = Annotated[str, AfterValidator(_validate_text)]
 
 
 class RuntimeCursor(_FrozenRuntimeModel):
@@ -91,40 +101,24 @@ class RuntimeCursor(_FrozenRuntimeModel):
 class RuntimeApprovedToolCall(_FrozenRuntimeModel):
     """Lifecycle owner 提供给 engine 的精确权限批准投影。"""
 
-    interaction_id: str
-    tool_call_id: str
-    tool_name: str
+    interaction_id: _RequiredText
+    tool_call_id: _RequiredText
+    tool_name: _RequiredText
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-    @field_validator("interaction_id", "tool_call_id", "tool_name")
-    @classmethod
-    def _validate_text(cls, value: str, info: ValidationInfo) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError(f"{info.field_name} 不能为空")
-        return normalized
 
 
 class RuntimeActivationInput(_FrozenRuntimeModel):
     """一次 start、resume 或 recover activation 的 engine 输入。"""
 
-    run_id: str
-    activation_id: str
-    session_id: str
+    run_id: _RequiredText
+    activation_id: _RequiredText
+    session_id: _RequiredText
     kind: Literal["start", "resume", "recover"]
     run_input: str | list[DataBlock]
     initial_session_message_count: int = Field(ge=0)
     cursor: RuntimeCursor
     options: RuntimeExecutionOptions
     interaction_projection: ToolResult | RuntimeApprovedToolCall | None = None
-
-    @field_validator("run_id", "activation_id", "session_id")
-    @classmethod
-    def _validate_identity(cls, value: str, info: ValidationInfo) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError(f"{info.field_name} 不能为空")
-        return normalized
 
     @model_validator(mode="after")
     def _validate_activation_shape(self) -> RuntimeActivationInput:
