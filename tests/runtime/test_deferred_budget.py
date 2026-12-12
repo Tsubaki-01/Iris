@@ -48,18 +48,19 @@ def test_hundred_deferred_tools_start_hidden_and_latest_first_fits_complete_sche
         tool_choice=None,
     )
     schemas = view.specs_for(selected.names)
-    measured, _ = project_context_request(
+    planned = project_context_request(
         measure_request(
             LLMRequest(model="test", messages=[Msg.user("question")], tools=schemas), _estimate
         ),
         source_indices={},
         config=ContextPolicyConfig(),
         trigger_tokens=3000,
+        target_tokens=2250,
         estimate_input_tokens=_estimate,
         select_optional=True,
         optional_tool_names=selected.optional_names,
     )
-    request = measured.request
+    request = planned.measured.request
     assert [schema.name for schema in request.tools] == ["tool_3"]
     assert request.tools[0] == next(
         schema for schema in schemas if schema.name == "tool_3"

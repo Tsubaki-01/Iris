@@ -1,4 +1,4 @@
-"""完整请求压力下的确定性工具正文投影，不改变已提交历史。"""
+"""稳定工具正文重放、完整请求选材与批量裁剪规划。"""
 
 import json
 from collections.abc import Callable, Mapping
@@ -8,11 +8,21 @@ from typing import cast
 from ..agents import ContextPolicyConfig
 from ..context import ContextSnapshot
 from ..context.source import render_context_snapshot
+from ..lifecycle import SessionToolResultProjection
 from ..message import DataBlock, ImageBlock, LLMRequest, TextBlock, ToolResultBlock
 from ._context_diagnostics import ContextPreparationRecorder
 from ._request_measurement import MeasuredRequest, measure_request
 from .compaction import _history_group_ends
 from .diagnostics import ContextDecision
+
+
+@dataclass(frozen=True, slots=True)
+class ContextProjectionResult:
+    """本步最终选材与待采用正文增量；候选本身不写入 session。"""
+
+    measured: MeasuredRequest
+    snapshot: ContextSnapshot | None
+    additions: tuple[SessionToolResultProjection, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,118 +35,83 @@ class _Observation:
     key: tuple[str, str, str] | None
 
 
+def replay_context_request(
+    measured: MeasuredRequest,
+    *,
+    source_indices: Mapping[int, int],
+    projections: tuple[SessionToolResultProjection, ...],
+    estimate_input_tokens: Callable[[LLMRequest], int],
+) -> MeasuredRequest:
+    """在当前有效历史中重放已采用文字，摘要候选也只调用这一纯投影。"""
+    if not projections:
+        return measured
+    positions = {
+        source_indices[id(message)]: index
+        for index, message in enumerate(measured.request.messages)
+        if id(message) in source_indices
+    }
+    replacements = {
+        (positions[item.message_index], item.block_index): item.text
+        for item in projections
+        if item.message_index in positions
+    }
+    if not replacements:
+        return measured
+    return measure_request(_replace_contents(measured.request, replacements), estimate_input_tokens)
+
+
 def project_context_request(
     measured: MeasuredRequest,
     *,
     source_indices: Mapping[int, int],
     config: ContextPolicyConfig,
     trigger_tokens: int,
+    target_tokens: int,
     estimate_input_tokens: Callable[[LLMRequest], int],
+    projections: tuple[SessionToolResultProjection, ...] = (),
     snapshot: ContextSnapshot | None = None,
     select_optional: bool = False,
     optional_tool_names: tuple[str, ...] = (),
     diagnostics: ContextPreparationRecorder | None = None,
-    candidate_only: bool = False,
-) -> tuple[MeasuredRequest, ContextSnapshot | None]:
-    """对已装配并计量的请求依次折叠重复、选择可选材料、短化旧观察。
+) -> ContextProjectionResult:
+    """先重放，再按尾部选材、正文批量裁剪、可选工具的顺序解除压力。
 
     Args:
-        measured: 已包含实际 context、动态快照、消息与逻辑工具定义的请求及计量。
-        source_indices: 本步骤原模型历史对象 identity 到原始消息下标的映射。
-        config: 已校验的上下文保留策略。
-        trigger_tokens: 既有 compaction 的压力线。
+        measured: 已装配完整 context、历史、动态快照与工具定义的请求及计量。
+        source_indices: 原历史 message identity 到 session 绝对消息下标的映射。
+        config: 已校验的正文保留策略。
+        trigger_tokens: 开启新一批处理的高水位。
+        target_tokens: 正文裁剪尽力达到的低水位。
         estimate_input_tokens: 当前 provider 的完整请求计量器。
-        snapshot: 本步骤已采集的完整快照或已冻结的选择。
-        select_optional: 仅首次装配允许选择；后续候选沿用冻结材料。
-        optional_tool_names: 可撤下工具定义的优先顺序，最优先项排在前。
-        diagnostics: 仅记录既有计量和决策的准备收集器。
-        candidate_only: 当前请求是压缩规划候选，不表示正式采用。
+        projections: 当前窗口已经采用的固定文字。
+        snapshot: 本步动态材料。
+        select_optional: 是否允许选择动态材料与可选工具。
+        optional_tool_names: 可撤工具按优先级从高到低排列。
+        diagnostics: 复用已有计量记录准备过程。
 
     Returns:
-        写时复制的已计量请求与本步骤选定快照；不修改原历史。
+        最终计量、动态选择和主请求发送前需要提交的正文增量。
     """
+    positions = {
+        index: source_indices[id(message)]
+        for index, message in enumerate(measured.request.messages)
+        if id(message) in source_indices
+    }
+    before_replay = measured.input_tokens
+    measured = replay_context_request(
+        measured,
+        source_indices=source_indices,
+        projections=projections,
+        estimate_input_tokens=estimate_input_tokens,
+    )
+    if diagnostics is not None and projections:
+        diagnostics.record("projection_replay", before_replay, measured.input_tokens)
     request, tokens = measured.request, measured.input_tokens
     if tokens < trigger_tokens:
-        if diagnostics is not None:
-            for stage in ("deduplicate", "optional_context", "optional_tools", "preview"):
-                diagnostics.record(
-                    stage,
-                    tokens,
-                    tokens,
-                    outcome="skipped",
-                    decisions=(ContextDecision("request", "input", "unchanged", "below_pressure"),),
-                )
-        return measured, snapshot
-    readable = config.enabled and _can_read_context(request)
-    groups = _closed_observations(request, source_indices) if readable else []
-    recent = config.preserve_recent_tool_groups
-    older = [item for group in (groups[:-recent] if recent else groups) for item in group]
-    latest = {item.key: item for group in groups for item in group if item.key is not None}
-    replacements: dict[tuple[int, int], str] = {}
-    representatives: set[tuple[int, int]] = set()
-    decisions: list[ContextDecision] = [
-        ContextDecision("observation", item.ref, "retained", "recent_group_protected")
-        for group in (groups[-recent:] if recent else [])
-        for item in group
-    ]
-    for item in older:
-        if item.key is None:
-            continue
-        representative = latest[item.key]
-        if representative.position == item.position:
-            continue
-        text = (
-            f"本次调用成功。重复正文见 {representative.ref}；"
-            f"可用 context_read 读取本次原文 {item.ref}。"
-        )
-        if len(text) < len(item.block.text):
-            replacements[item.position] = text
-            representatives.add(representative.position)
-            decisions.append(
-                ContextDecision(
-                    "observation", item.ref, "replaced", "duplicate_observation", representative.ref
-                )
-            )
-    before_dedup = tokens
-    if replacements:
-        candidate = measure_request(_replace_contents(request, replacements), estimate_input_tokens)
-        if candidate.input_tokens < tokens:
-            measured = candidate
-            request, tokens = measured.request, measured.input_tokens
-        else:
-            replacements.clear()
-            representatives.clear()
-            decisions = [
-                ContextDecision(
-                    item.subject_kind,
-                    item.subject_ref,
-                    "unchanged" if item.action == "replaced" else item.action,
-                    "candidate_not_smaller" if item.action == "replaced" else item.reason_code,
-                    item.related_ref,
-                )
-                for item in decisions
-            ]
-    if diagnostics is not None:
-        diagnostics.record(
-            "deduplicate",
-            before_dedup,
-            tokens,
-            outcome="candidate" if candidate_only else "applied" if replacements else "skipped",
-            decisions=tuple(decisions)
-            if groups
-            else (
-                ContextDecision(
-                    "request",
-                    "observations",
-                    "unchanged",
-                    "no_observations"
-                    if readable
-                    else ("context_read_unavailable" if config.enabled else "projection_disabled"),
-                ),
-            ),
-        )
-    selected_context = False
-    if select_optional and snapshot is not None and tokens >= trigger_tokens:
+        return ContextProjectionResult(measured, snapshot)
+
+    # 动态快照在尾部，先解除这部分压力，尽量保留已经发送的历史与工具目录。
+    if select_optional and snapshot is not None:
         optional = sorted(
             (
                 (index, item)
@@ -145,62 +120,123 @@ def project_context_request(
             ),
             key=lambda entry: (entry[1].priority, -entry[0]),
         )
-        for _, item in optional:
-            selected_context = True
-            before_optional = tokens
+        for _, contribution in optional:
+            before = tokens
             snapshot = ContextSnapshot(
-                tuple(
-                    contribution
-                    for contribution in snapshot.contributions
-                    if contribution.key != item.key
-                )
+                tuple(part for part in snapshot.contributions if part.key != contribution.key)
             )
             request = request.model_copy(
-                update={
-                    "messages": [
-                        *request.messages[:-1],
-                        render_context_snapshot(snapshot),
-                    ]
-                }
+                update={"messages": [*request.messages[:-1], render_context_snapshot(snapshot)]}
             )
             measured = measure_request(request, estimate_input_tokens)
             tokens = measured.input_tokens
             if diagnostics is not None:
                 diagnostics.record(
                     "optional_context",
-                    before_optional,
+                    before,
                     tokens,
-                    outcome="candidate" if candidate_only else "applied",
                     decisions=(
-                        ContextDecision("contribution", item.key, "removed", "optional_priority"),
+                        ContextDecision(
+                            "contribution", contribution.key, "removed", "optional_priority"
+                        ),
                     ),
                 )
             if tokens < trigger_tokens:
                 break
-    if diagnostics is not None and not selected_context:
+    if tokens < trigger_tokens:
+        return ContextProjectionResult(measured, snapshot)
+
+    baseline = measured
+    adopted = {(item.message_index, item.block_index) for item in projections}
+    readable = config.enabled and _can_read_context(request)
+    groups = _closed_observations(request, positions, adopted) if readable else []
+    recent = config.preserve_recent_tool_groups
+    older = [item for group in (groups[:-recent] if recent else groups) for item in group]
+    latest = {item.key: item for group in groups for item in group if item.key is not None}
+    representatives: set[tuple[int, int]] = set()
+    additions: dict[tuple[int, int], SessionToolResultProjection] = {}
+    if diagnostics is not None:
         diagnostics.record(
-            "optional_context",
+            "prune_candidates",
             tokens,
             tokens,
-            outcome="skipped",
-            decisions=(
-                ContextDecision(
-                    "request",
-                    "contributions",
-                    "unchanged",
-                    "below_pressure"
-                    if tokens < trigger_tokens
-                    else "selection_frozen"
-                    if not select_optional
-                    else "no_optional_context",
-                ),
+            outcome="candidate" if older else "skipped",
+            decisions=tuple(
+                ContextDecision("observation", item.ref, "retained", "recent_group_protected")
+                for group in (groups[-recent:] if recent else [])
+                for item in group
             ),
         )
-    selected_tools = False
+
+    def replace_observation(item: _Observation, text: str, stage: str, reason: str) -> bool:
+        nonlocal measured, request, tokens
+        candidate = measure_request(
+            _replace_contents(request, {item.position: text}), estimate_input_tokens
+        )
+        smaller = candidate.input_tokens < tokens
+        if diagnostics is not None:
+            diagnostics.record(
+                stage,
+                tokens,
+                candidate.input_tokens,
+                outcome="candidate" if smaller else "rejected",
+                decisions=(
+                    ContextDecision(
+                        "observation",
+                        item.ref,
+                        "replaced" if smaller else "unchanged",
+                        reason if smaller else "candidate_not_smaller",
+                    ),
+                ),
+            )
+        if smaller:
+            measured = candidate
+            request, tokens = measured.request, measured.input_tokens
+            additions[item.position] = SessionToolResultProjection.model_construct(
+                message_index=positions[item.position[0]],
+                block_index=item.position[1],
+                text=text,
+            )
+        return smaller
+
+    for item in older:
+        if tokens <= target_tokens:
+            break
+        if item.key is None:
+            continue
+        representative = latest[item.key]
+        if representative.position == item.position:
+            continue
+        text = f"本次工具调用成功；重复正文已折叠。原文：{item.ref}（context_read 可分页读取）。"
+        if len(text) < len(item.block.text) and replace_observation(
+            item, text, "deduplicate", "duplicate_observation"
+        ):
+            representatives.add(representative.position)
+
+    preview_chars = config.old_result_preview_chars
+    for item in older:
+        if tokens <= target_tokens:
+            break
+        if item.position in additions or item.position in representatives:
+            continue
+        content = item.block.text
+        if len(content) <= preview_chars:
+            continue
+        head = preview_chars * 3 // 4
+        tail = preview_chars - head
+        text = (
+            "[本次工具调用成功；历史正文已移出当前窗口]\n"
+            f"工具：{item.block.name}\n原文：{item.ref}（context_read 可分页读取）"
+        )
+        if preview_chars:
+            text += f"\n预览：{content[:head]}{content[-tail:] if tail else ''}"
+        if len(text) < len(content):
+            replace_observation(item, text, "preview", "old_observation_preview")
+
+    # 工具定义可能位于请求前缀，正文仍不能解除压力时才撤下可选定义。
     if select_optional and tokens >= trigger_tokens:
         for name in reversed(optional_tool_names):
-            selected_tools = True
-            before_tool = tokens
+            before = tokens
             request = request.model_copy(
                 update={"tools": [tool for tool in request.tools if tool.name != name]}
             )
@@ -209,102 +245,38 @@ def project_context_request(
             if diagnostics is not None:
                 diagnostics.record(
                     "optional_tools",
-                    before_tool,
+                    before,
                     tokens,
-                    outcome="candidate" if candidate_only else "applied",
                     decisions=(ContextDecision("tool", name, "removed", "optional_priority"),),
                 )
             if tokens < trigger_tokens:
                 break
-    if diagnostics is not None and not selected_tools:
-        diagnostics.record(
-            "optional_tools",
-            tokens,
-            tokens,
-            outcome="skipped",
-            decisions=(
-                ContextDecision(
-                    "request",
-                    "tools",
-                    "unchanged",
-                    "below_pressure"
-                    if tokens < trigger_tokens
-                    else "selection_frozen"
-                    if not select_optional
-                    else "no_optional_tools",
-                ),
-            ),
+
+    if additions and tokens >= trigger_tokens:
+        # 摘要接收原始材料；未采用的新正文不能残留在最终请求或污染摘要候选。
+        measured = (
+            baseline
+            if request.tools == baseline.request.tools
+            else measure_request(
+                baseline.request.model_copy(update={"tools": request.tools}), estimate_input_tokens
+            )
         )
-    if tokens < trigger_tokens:
         if diagnostics is not None:
             diagnostics.record(
-                "preview",
-                tokens,
-                tokens,
-                outcome="skipped",
+                "prune",
+                baseline.input_tokens,
+                measured.input_tokens,
+                outcome="rejected",
                 decisions=(
-                    ContextDecision("request", "observations", "unchanged", "below_pressure"),
+                    ContextDecision("request", "observations", "unchanged", "pressure_remaining"),
                 ),
             )
-        return measured, snapshot
-    preview_chars = config.old_result_preview_chars
-    preview_attempted = False
-    for item in older:
-        if item.position in replacements or item.position in representatives:
-            continue
-        content = item.block.text
-        if len(content) <= preview_chars:
-            continue
-        head = preview_chars * 3 // 4
-        tail = preview_chars - head
-        preview = content[:head] + (content[-tail:] if tail else "")
-        text = (
-            "[本次工具调用成功；历史正文已移出当前窗口]\n"
-            f"工具：{item.block.name}\n原文：{item.ref}（context_read 可分页读取）"
-        )
-        if preview_chars:
-            text += f"\n预览：{preview}"
-        if len(text) >= len(content):
-            continue
-        candidate = measure_request(
-            _replace_contents(request, {item.position: text}), estimate_input_tokens
-        )
-        preview_attempted = True
-        if diagnostics is not None:
-            diagnostics.record(
-                "preview",
-                tokens,
-                candidate.input_tokens,
-                outcome="candidate"
-                if candidate_only
-                else ("applied" if candidate.input_tokens < tokens else "rejected"),
-                decisions=(
-                    ContextDecision(
-                        "observation",
-                        item.ref,
-                        "replaced" if candidate.input_tokens < tokens else "unchanged",
-                        "old_observation_preview"
-                        if candidate.input_tokens < tokens
-                        else "candidate_not_smaller",
-                    ),
-                ),
-            )
-        if candidate.input_tokens < tokens:
-            measured = candidate
-            request, tokens = measured.request, measured.input_tokens
-            if tokens < trigger_tokens:
-                break
-    if diagnostics is not None and not preview_attempted:
-        diagnostics.record(
-            "preview",
-            tokens,
-            tokens,
-            outcome="skipped",
-            decisions=(
-                ContextDecision("request", "observations", "unchanged", "no_preview_candidate"),
-            ),
-        )
-    return measured, snapshot
+        return ContextProjectionResult(measured, snapshot)
+    return ContextProjectionResult(
+        measured,
+        snapshot,
+        tuple(sorted(additions.values(), key=lambda item: (item.message_index, item.block_index))),
+    )
 
 
 def _can_read_context(request: LLMRequest) -> bool:
@@ -317,7 +289,7 @@ def _can_read_context(request: LLMRequest) -> bool:
 
 
 def _closed_observations(
-    request: LLMRequest, source_indices: Mapping[int, int]
+    request: LLMRequest, positions: Mapping[int, int], adopted: set[tuple[int, int]]
 ) -> list[list[_Observation]]:
     groups: list[list[_Observation]] = []
     start = 0
@@ -330,6 +302,8 @@ def _closed_observations(
                 message = request.messages[message_index]
                 for block_index, block in enumerate(message.blocks):
                     if not isinstance(block, ToolResultBlock) or block.is_error:
+                        continue
+                    if (positions[message_index], block_index) in adopted:
                         continue
                     metadata = block.metadata.get("extra", {})
                     if metadata.get("context_retention") != "observation":
@@ -353,7 +327,7 @@ def _closed_observations(
                     observations.append(
                         _Observation(
                             (message_index, block_index),
-                            f"result:{source_indices[id(message)]}:{block_index}",
+                            f"result:{positions[message_index]}:{block_index}",
                             block,
                             key,
                         )

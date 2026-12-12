@@ -76,6 +76,7 @@ from ..lifecycle.models import (
     RunStopReason,
     RunToolCallRecord,
     RunUsage,
+    SessionContextWindow,
     SessionReadState,
     SessionSnapshot,
     SubagentRunLink,
@@ -87,6 +88,7 @@ from ..lifecycle.store import (
     AdmitChildRun,
     ClaimToolCall,
     CommitCompaction,
+    CommitContextProjection,
     CommitModelStep,
     CommitRunInput,
     CommitToolResult,
@@ -119,6 +121,7 @@ from ..lifecycle.transitions import (
 from ..message.message import Msg, TextBlock
 from ..tools.base import ToolErrorInfo, ToolResult
 from ._compaction import add_compaction_usage, validate_compaction_commit
+from ._context_projection import append_result_projections, validate_context_commit
 from ._navigation import child_run_page, run_page, session_page
 from ._session_history import (
     build_fork_point_page,
@@ -836,6 +839,48 @@ class InMemoryLifecycleStore:
             )
             self._runs[run.run_id] = updated
             return deepcopy(RunCommit(run=updated, checkpoint=self._checkpoints[run.run_id]))
+
+    def commit_context_projection(self, command: CommitContextProjection) -> RunCommit:
+        """在同一锁内采用正文增量并同步 checkpoint，保留原文及 reservation。"""
+        command = deepcopy(command)
+        with self._lock:
+            run = self._require_active(command)
+            session = self._require_history_preconditions(run, command.expected_session_revision)
+            checkpoint = self._require_checkpoint(run.run_id)
+            validate_context_commit(run, checkpoint, command.checkpoint)
+            self._validate_checkpoint_replacement(
+                run,
+                checkpoint,
+                command.checkpoint,
+                command.activation_id,
+                session.snapshot.revision + 1,
+                run.usage,
+            )
+            window = append_result_projections(
+                cast(SessionContextWindow, session.snapshot.context_window), command.additions
+            )
+            next_session = replace(
+                session,
+                snapshot=session.snapshot.model_copy(
+                    update={"context_window": window, "revision": session.snapshot.revision + 1}
+                ),
+            )
+            updated = self._replace_run(
+                run,
+                revision=run.revision + 1,
+                checkpoint_sequence=command.checkpoint.sequence,
+                updated_at=command.now,
+            )
+            self._sessions[run.session_id] = next_session
+            self._runs[run.run_id] = updated
+            self._checkpoints[run.run_id] = command.checkpoint
+            return deepcopy(
+                RunCommit(
+                    run=updated,
+                    session_revision=next_session.snapshot.revision,
+                    checkpoint=command.checkpoint,
+                )
+            )
 
     def commit_compaction(self, command: CommitCompaction) -> RunCommit:
         """原子替换摘要投影、版本与 checkpoint，保留全量原文。"""

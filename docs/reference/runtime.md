@@ -223,6 +223,11 @@ schema。自定义 Store 必须直接实现同一导航协议与新的 AdmitChil
 
 `SessionSnapshot` 包含 `session_id`、`revision=0`、`messages=[]`、`compaction=None`、`context_window=None`、`forked_from_run_id=None`。摘要是模型视图的投影，原始消息仍在 `messages`；大量历史分页使用下面的 Store 查询，而不是先加载全部再截取。
 
+`SessionContextWindow` 保存已采用的 memory 背景及 `result_projections` tuple。每条
+`SessionToolResultProjection(message_index, block_index, text)` 固定一个原始工具结果的模型可见
+文字，同一地址至多一条。正文采用先于主请求发送，并原子推进 session/run revision 与 checkpoint；
+原始消息和模型步计数不变。恢复重放已采用文字，fork 的新窗口独立建立。
+
 ## 人工交互类型
 
 从 `iris.hitl` 导入：
@@ -408,6 +413,7 @@ mixed 模式保留有界 submission 缓冲和 durable 事件水位，按需从 S
 | `commit_model_step` | `CommitModelStep` | 完整响应、usage、工具准备事实和下一检查点 |
 | `record_compaction_usage` | `RecordCompactionUsage` | 记录压缩调用用量 |
 | `commit_compaction` | `CommitCompaction` | 原子更新摘要、窗口与检查点 |
+| `commit_context_projection` | `CommitContextProjection` | 发送前追加固定正文投影，同步窗口与检查点，保留原文及 pending 模型步 |
 | `claim_tool_call` | `ClaimToolCall` | 工具体执行前登记 claim |
 | `commit_tool_result` | `CommitToolResult` | 结果、消息增量、工具状态与检查点 |
 | `suspend_run` | `SuspendRun` | 保存 Interaction 并进入 waiting |

@@ -27,9 +27,10 @@ def test_diagnostics_reuse_existing_measurements_and_record_real_decisions() -> 
         source_indices={id(message): i for i, message in enumerate(raw)},
         config=ContextPolicyConfig(preserve_recent_tool_groups=2),
         trigger_tokens=100,
+        target_tokens=75,
         estimate_input_tokens=estimate,
     )
-    expected, _ = project_context_request(measure_request(request, estimate), **kwargs)
+    expected = project_context_request(measure_request(request, estimate), **kwargs).measured
     original_counts = list(counts)
     counts.clear()
     facts: list[ContextPreparation] = []
@@ -44,9 +45,10 @@ def test_diagnostics_reuse_existing_measurements_and_record_real_decisions() -> 
         publish=facts.append,
     )
     with diagnostic:
-        actual, _ = project_context_request(
+        planned = project_context_request(
             measure_request(request, estimate), **kwargs, diagnostics=diagnostic
         )
+        actual = planned.measured
         diagnostic.ready(actual, ())
     assert actual == expected
     assert counts == original_counts

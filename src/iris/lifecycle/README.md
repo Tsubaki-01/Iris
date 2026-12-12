@@ -142,8 +142,14 @@ checkpoint recovery 仍是完整验证边界，JSON-safe 约束仍由 durable mo
 `CommitRunInput.initial_context_window` 首次必须显式传窗口，之后必须为 `None`，以保留已采用文本。
 输入组、窗口、session revision 和 checkpoint 同事务提交；空消息初始化仍推进一次 revision，
 消息与窗口一起变化也只推进一次。
-后续 run、HITL 和恢复复用该窗口；只有成功的 `CommitCompaction.context_window` 会替换它。
-取消、失败或 CAS 冲突均保留旧窗口。Checkpoint v4 通过 session revision 绑定窗口，不复制其正文。
+后续 run、HITL 和恢复复用该窗口；成功的 `CommitCompaction.context_window` 更新 memory 背景。
+窗口还保存 `result_projections: tuple[SessionToolResultProjection, ...]`，每条记录包含原始
+`message_index`、`block_index` 和固定 `text`，同一地址至多一条。
+`CommitContextProjection` 在主请求前追加这些记录，保持已有背景与文字，原子推进 session/run
+revision 和 checkpoint sequence，不改变原文、cursor、usage 或 pending reservation，不产生事件。
+它与摘要提交共用 SAFE/before_model、activation fence 和 CAS 约束。提交失败保留旧窗口；
+提交成功后的 provider 失败不撤销记录。摘要成功清理已覆盖记录，保留未覆盖后缀。
+Checkpoint v4 通过 session revision 绑定窗口，不复制其正文。Fork 仍初始化自己的空窗口。
 Memory 概览读取与窗口选择由 runtime 负责，不通过 `RuntimeExecutionOptions` 传入查询或结果快照。
 `request_options` 在此输入边界一次解析逻辑 `tool_choice`、`response_format` 和
 `provider_options`，拒绝协议包装与请求级 `api_style`；runtime 直接应用已经验证的覆盖值。

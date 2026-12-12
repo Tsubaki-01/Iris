@@ -1,4 +1,4 @@
-"""完整请求按重复折叠、可选材料、旧观察的唯一顺序减载。"""
+"""完整请求先移除尾部可选材料，再批量裁剪旧观察。"""
 
 from iris.agents import ContextPolicyConfig
 from iris.context import ContextContribution, ContextSnapshot
@@ -17,7 +17,7 @@ def _project(
     select: bool = True,
     tools: bool = True,
 ) -> tuple[LLMRequest, ContextSnapshot | None]:
-    measured, selected = project_context_request(
+    planned = project_context_request(
         measure_request(
             LLMRequest(
                 model="test",
@@ -33,20 +33,21 @@ def _project(
         source_indices={id(message): index for index, message in enumerate(history)},
         config=ContextPolicyConfig(preserve_recent_tool_groups=0, old_result_preview_chars=0),
         trigger_tokens=trigger,
+        target_tokens=trigger * 3 // 4,
         estimate_input_tokens=_estimate,
         snapshot=snapshot,
         select_optional=select,
     )
-    return measured.request, selected
+    return planned.measured.request, planned.snapshot
 
 
-def test_duplicate_folding_precedes_optional_removal() -> None:
+def test_tail_optional_removal_precedes_duplicate_folding() -> None:
     body = "same" * 1000
     snapshot = ContextSnapshot((ContextContribution("optional", "notes" * 100, required=False),))
     request, selected = _project([*_batch(body), *_batch(body)], snapshot, trigger=5500)
-    assert selected is snapshot
-    assert "重复正文见" in request.messages[2].tool_results[0].text
-    assert "notes" in request.messages[-1].text
+    assert selected.contributions == ()
+    assert "重复正文已折叠" in request.messages[2].tool_results[0].text
+    assert "notes" not in request.messages[-1].text
 
 
 def test_optional_removal_precedes_old_observation_shortening() -> None:

@@ -30,6 +30,11 @@ class CompactionConfig(BaseModel):
         return floor(self.input_budget_tokens * 0.8)
 
     @property
+    def prune_target_tokens(self) -> int:
+        """返回确定性批量裁剪尽力达到的 60% 低水位。"""
+        return floor(self.input_budget_tokens * 0.6)
+
+    @property
     def keep_recent_tokens(self) -> int:
         """返回近期原文的软保留目标。"""
         return ceil(self.input_budget_tokens * self.keep_recent_ratio)

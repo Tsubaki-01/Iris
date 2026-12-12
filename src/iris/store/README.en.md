@@ -196,6 +196,16 @@ increment, including initialization with no messages. That revision binds the ch
 Sources are historical metadata; current
 runner configuration still determines tool read scope.
 
+### Adopting result projections
+
+`commit_context_projection(CommitContextProjection)` appends fixed result text to
+`context_window.result_projections` before the main request, using the existing `context_window_json`
+column and schema. Both stores share `_context_projection.py` for transition checks and incremental
+merging; adopted addresses cannot be overwritten. Session/run revisions and checkpoint sequence
+advance together, preserving raw history, memory background, cursor, usage, and pending reservation.
+The receipt has no events. SQLite write failures roll back the whole transaction; adopted records
+are replayed across later runs and recovery.
+
 ### Summary usage and history projection
 
 `record_compaction_usage(RecordCompactionUsage)` adds to `RunUsage.compaction` under the current
@@ -210,6 +220,7 @@ and checkpoint sequence, and appends one `context.compacted` event. Raw messages
 reservation, and usage stay unchanged. The store checks the selection snapshot's session revision,
 activation fence, cancellation, and advancing coverage. Runtime owns tool-group boundaries and
 token limits. The event contains only the covered count and before/after input estimates.
+Runtime supplies a window with covered result projections removed and fixed tail records retained.
 Cancellation, failed candidates, and CAS conflicts preserve the old window. A later SQLite write
 failure rolls back the summary and window together.
 

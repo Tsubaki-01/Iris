@@ -324,12 +324,31 @@ class MemoryOverviewSource(_FrozenModel):
     source_revision: int | None = None
 
 
+class SessionToolResultProjection(_FrozenModel):
+    """当前窗口已采用的工具结果文字，以原始消息绝对位置定位。"""
+
+    message_index: int = Field(ge=0)
+    block_index: int = Field(ge=0)
+    text: str
+
+
 class SessionContextWindow(_FrozenModel):
-    """一次 session 上下文窗口固定采用的 memory 文本与来源。"""
+    """Session 窗口采用的 memory 背景与稳定工具正文投影。"""
 
     memory_overview: str = ""
     mode: Literal["full", "navigation"] = "navigation"
     sources: tuple[MemoryOverviewSource, ...] = ()
+    result_projections: tuple[SessionToolResultProjection, ...] = ()
+
+    @field_validator("result_projections")
+    @classmethod
+    def _validate_projection_addresses(
+        cls, value: tuple[SessionToolResultProjection, ...]
+    ) -> tuple[SessionToolResultProjection, ...]:
+        addresses = {(item.message_index, item.block_index) for item in value}
+        if len(addresses) != len(value):
+            raise ValueError("同一工具结果只能采用一份投影")
+        return tuple(sorted(value, key=lambda item: (item.message_index, item.block_index)))
 
 
 class RunUsage(_FrozenModel):
@@ -872,6 +891,7 @@ __all__ = [
     "SessionReadState",
     "SessionCompaction",
     "SessionContextWindow",
+    "SessionToolResultProjection",
     "TokenUsage",
     "ToolCallPhase",
     "ToolErrorPolicy",

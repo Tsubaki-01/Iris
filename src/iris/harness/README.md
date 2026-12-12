@@ -648,7 +648,12 @@ start、resume、subagent parent resume 和 recover 都从 durable run 传递 `r
 
 新 runtime 未绑定 memory service 时，普通请求、HITL 与恢复都不把已保存概览追加到 system。
 这个选择不修改已保存窗口，也不额外推进 session revision；静态 memory 和普通历史仍保留。
-关闭后的成功压缩在原事务内提交空窗口；失败保留旧摘要和窗口，后续请求继续屏蔽该概览。
+关闭后的成功压缩在原事务内清除窗口概览，并保留未覆盖后缀的固定正文投影；失败保留旧摘要和
+窗口，后续请求继续屏蔽该概览。
+
+正文批量裁剪通过 `StoreRuntimeCommitPort.commit_context_projection()` 在主请求前采用，
+窗口、session revision 和 checkpoint 同事务更新，保持 pending 模型步。恢复和后续 Run 重放
+已采用文字；provider 失败不回滚正文。候选规划及动态快照不写入这份窗口状态。
 
 `memory.enabled` 默认关闭；开启时自动注册 Search/Fetch，写工具仍需显式声明。关闭时不挂载
 宿主传入的 service；开启时复用其原有依赖。改配置后重建 Agent 并使用新会话，不支持热切换。

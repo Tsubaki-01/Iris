@@ -47,6 +47,7 @@ from .models import (
     SessionCompaction,
     SessionContextWindow,
     SessionSnapshot,
+    SessionToolResultProjection,
     SubagentRunLink,
     TokenUsage,
 )
@@ -173,6 +174,19 @@ class RecordCompactionUsage:
     expected_run_revision: int
     activation_id: str
     usage: TokenUsage
+    now: datetime
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CommitContextProjection:
+    """在模型请求前原子追加正文投影，保持 cursor 与模型 reservation。"""
+
+    run_id: str
+    expected_run_revision: int
+    activation_id: str
+    expected_session_revision: int
+    additions: tuple[SessionToolResultProjection, ...]
+    checkpoint: RunCheckpoint
     now: datetime
 
 
@@ -360,6 +374,10 @@ class LifecycleStore(Protocol):
 
     def commit_compaction(self, command: CommitCompaction) -> RunCommit: ...
 
+    def commit_context_projection(self, command: CommitContextProjection) -> RunCommit:
+        """原子采用新增工具正文投影，不改变原始历史或模型步计数。"""
+        ...
+
     def commit_model_step(self, command: CommitModelStep) -> RunCommit: ...
 
     def claim_tool_call(self, command: ClaimToolCall) -> RunCommit: ...
@@ -475,6 +493,7 @@ __all__ = [
     "CommitModelStep",
     "CommitRunInput",
     "CommitCompaction",
+    "CommitContextProjection",
     "RecordCompactionUsage",
     "CommitToolResult",
     "CreateRun",

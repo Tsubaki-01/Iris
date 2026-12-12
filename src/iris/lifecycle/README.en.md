@@ -168,8 +168,15 @@ The first `CommitRunInput.initial_context_window` must explicitly provide a wind
 must pass `None` to retain the adopted text. The input group, window, session revision, and checkpoint
 commit together. Initialization advances the revision once even with no messages; changing both
 messages and the window also advances it only once. Later runs, HITL, and recovery
-reuse that window. Only a successful `CommitCompaction.context_window` replaces it; cancellation,
-failure, and CAS conflicts preserve the previous value. Checkpoint v4 binds the window through the
+reuse that window. Successful `CommitCompaction.context_window` refreshes memory background.
+The window also stores `result_projections: tuple[SessionToolResultProjection, ...]`; each record
+contains an original `message_index`, `block_index`, and fixed `text`, with one record per address.
+`CommitContextProjection` appends records before the main request and atomically advances session/run
+revisions and checkpoint sequence. Existing background, raw history, cursor, usage, and reservation
+stay unchanged, with no new event. It shares SAFE/before_model, activation fence, and CAS checks with
+compaction. A failed commit retains the old window; later provider failure does not undo an adopted
+record. Compaction removes covered records and preserves the tail. Forks initialize their own window.
+Checkpoint v4 binds the window through the
 session revision without duplicating its text. `request_options` parses logical `tool_choice`,
 `response_format`, and `provider_options` once at this boundary, rejecting protocol wrappers and
 request-level `api_style`; runtime applies the validated overrides directly.

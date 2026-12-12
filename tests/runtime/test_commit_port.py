@@ -30,12 +30,14 @@ from iris.lifecycle import (
     RunToolCallRecord,
     SessionCompaction,
     SessionContextWindow,
+    SessionToolResultProjection,
     TokenUsage,
 )
 from iris.message import Msg, ToolUseBlock
 from iris.runtime import RuntimeCursor
 from iris.runtime.commit import (
     RuntimeCompactionCommit,
+    RuntimeContextProjectionCommit,
     RuntimeModelStepCommit,
     RuntimeRunInputCommit,
     RuntimeToolCall,
@@ -667,3 +669,36 @@ def test_compaction_usage_accepts_later_cancellation_and_rejects_projection() ->
         )
     assert port.load_model_context(include_tool_discovery=False) == session
     assert port.run.usage.compaction.total_tokens == 22_000
+
+
+def test_result_projection_commit_preserves_pending_reservation_on_rebind() -> None:
+    """正文采用推进 session/checkpoint 后，恢复端口仍只复用原模型步。"""
+    store, port = _reserved_compaction_port()
+    before = port.load_model_context(include_tool_discovery=False)
+    cursor, usage = port.cursor, port.run.usage
+    entry = SessionToolResultProjection(message_index=2, block_index=0, text="result:2:0")
+    assert (
+        port.commit_context_projection(
+            RuntimeContextProjectionCommit(
+                cursor_before=cursor,
+                expected_session_revision=before.header.revision,
+                additions=(entry,),
+            )
+        )
+        == cursor
+    )
+    assert port.run.usage == usage
+    assert port.checkpoint.session_revision == before.header.revision + 1
+    resumed = StoreRuntimeCommitPort(
+        store=store,
+        run=port.run,
+        activation_id="activation_1",
+        cursor=cursor,
+        clock=lambda: NOW,
+        event_collector=_RunEventCollector(),
+        workspace_root=Path("workspace"),
+    )
+    revision = resumed.run.revision
+    assert resumed.reserve_model_step(cursor).granted
+    assert resumed.run.revision == revision
+    assert resumed.load_session_header().context_window.result_projections == (entry,)

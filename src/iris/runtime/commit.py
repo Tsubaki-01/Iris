@@ -20,6 +20,7 @@ from ..lifecycle import (
     SessionContextSnapshot,
     SessionContextWindow,
     SessionHeader,
+    SessionToolResultProjection,
     TokenUsage,
 )
 from ..lifecycle.models import SubagentRunLink
@@ -78,6 +79,15 @@ class RuntimeRunInputCommit:
     message_delta: tuple[Msg, ...]
     cursor_after: RuntimeCursor
     initial_context_window: SessionContextWindow | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RuntimeContextProjectionCommit:
+    """主请求发送前采用的正文增量，不改变 cursor 与模型 reservation。"""
+
+    cursor_before: RuntimeCursor
+    expected_session_revision: int
+    additions: tuple[SessionToolResultProjection, ...]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -166,6 +176,9 @@ class RuntimeCommitPort(Protocol):
 
     def commit_compaction(self, commit: RuntimeCompactionCommit) -> RuntimeCursor:
         """原子提交摘要投影，返回保持不变的执行 cursor。"""
+
+    def commit_context_projection(self, commit: RuntimeContextProjectionCommit) -> RuntimeCursor:
+        """原子采用正文增量，保持 pending reservation 与原始历史。"""
 
     def claim_tool_call(self, call: RuntimeToolCall) -> ToolCallClaim:
         """在工具 effect 前 durable claim 精确调用。"""
@@ -321,6 +334,7 @@ __all__ = [
     "ModelStepReservation",
     "RuntimeCommitPort",
     "RuntimeCompactionCommit",
+    "RuntimeContextProjectionCommit",
     "RuntimeModelStepCommit",
     "RuntimeRunInputCommit",
     "RuntimeSuspension",

@@ -15,8 +15,13 @@ from fakes import (
 
 from iris.agents import AgentConfig
 from iris.context import ContextBuildInput, ContextSection, ContextSlot
+from iris.exceptions import IrisProviderError
 from iris.harness._context_access import ContextAccess
-from iris.lifecycle import RuntimeExecutionOptions, SessionContextWindow
+from iris.lifecycle import (
+    RuntimeExecutionOptions,
+    SessionContextWindow,
+    SessionToolResultProjection,
+)
 from iris.memory import MemoryService, SQLiteMemoryStore
 from iris.message import (
     ImageBlock,
@@ -254,12 +259,16 @@ async def test_memory_delta_uses_unpruned_history_then_final_window_is_reduced(
         activation, commits=port, cancellation=MutableCancellationSignal()
     )
     assert result.outcome is RuntimeActivationOutcome.COMPLETED
-    assert port.context_window is navigation
+    assert port.context_window.memory_overview == navigation.memory_overview
+    assert port.context_window.mode == navigation.mode
+    assert len(port.projection_commits) == 1
     assert len(provider.requests) == 1 and not port.compaction_commits
     actual = provider.requests[0]
     assert actual.messages[0].text.endswith(navigation.memory_overview)
     assert any(
-        "重复正文见" in block.text for message in actual.messages for block in message.tool_results
+        "重复正文已折叠" in block.text
+        for message in actual.messages
+        for block in message.tool_results
     )
     assert (
         provider.estimate_input_tokens(actual)
@@ -281,3 +290,141 @@ async def test_memory_delta_uses_unpruned_history_then_final_window_is_reduced(
         for message in request.messages
         for block in message.tool_results
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "commit", "provider"])
+async def test_main_request_follows_adoption_and_failure_keeps_the_right_window(
+    tmp_path: Path, failure: str | None
+) -> None:
+    """81%→65% 不调用摘要；发送前已提交，提交失败不发送，provider 失败不回滚。"""
+    body = "original observation" * 100
+    raw = [message for name in ("a", "b", "c") for message in _batch(body, name)]
+
+    class Provider(CountingProvider):
+        """模拟候选耗尽但已解除压力的完整请求计量。"""
+
+        def estimate_input_tokens(self, request: LLMRequest) -> int:
+            results = [block for message in request.messages for block in message.tool_results]
+            return 6500 + 1600 * (results[0].text == body)
+
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            assert request.provider_options.get("num_retries") != 0
+            assert len(port.projection_commits) == 1
+            entry = port.context_window.result_projections[0]
+            assert request.messages[2].tool_results[0].text == entry.text
+            if failure == "provider":
+                self.requests.append(request)
+                raise IrisProviderError("provider failed")
+            return await super().complete(request)
+
+    provider = Provider()
+    runtime = build_runtime(
+        workspace_root=tmp_path,
+        agent_config=AgentConfig(
+            name="projection",
+            model="openai/test",
+            system="rules",
+            compaction={"input_budget_tokens": 10000},
+        ),
+        context_input=ContextBuildInput(
+            system=ContextSection(slots=[ContextSlot(name="rules", content="fixed")])
+        ),
+        provider=provider,
+        tool_registry=_registry(),
+    )
+    activation = start_activation(initial_session_message_count=len(raw))
+    port = FakeRuntimeCommitPort(
+        activation,
+        messages=raw,
+        fail_at="commit_context_projection" if failure == "commit" else None,
+    )
+    result = await runtime.execute(
+        activation, commits=port, cancellation=MutableCancellationSignal()
+    )
+    assert not port.compaction_commits
+    assert port.messages[: len(raw)] == raw
+    if failure == "commit":
+        assert result.outcome is RuntimeActivationOutcome.FAILED
+        assert provider.requests == [] and port.context_window.result_projections == ()
+    else:
+        assert len(provider.requests) == 1
+        assert len(port.context_window.result_projections) == 1
+        assert result.outcome is (
+            RuntimeActivationOutcome.FAILED if failure else RuntimeActivationOutcome.COMPLETED
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_memory", [False, True])
+@pytest.mark.parametrize("summary_failure", [False, True])
+async def test_compaction_keeps_only_uncovered_fixed_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_memory: bool, summary_failure: bool
+) -> None:
+    """摘要读原文；两个窗口采用分支均保留尾部固定文字，失败不发布候选。"""
+    import iris.runtime.runtime as runtime_module
+
+    raw = [*_batch("A" * 2000, "a"), Msg.assistant("old history" * 1500), *_batch("B" * 2000, "b")]
+    entries = tuple(
+        SessionToolResultProjection(
+            message_index=index, block_index=0, text=f"fixed result:{index}:0"
+        )
+        for index in (1, 4)
+    )
+    adopted = SessionContextWindow(result_projections=entries)
+
+    async def windows(**kwargs: Any) -> tuple[SessionContextWindow, SessionContextWindow]:
+        window = SessionContextWindow(memory_overview="new memory", mode="full")
+        return window, window
+
+    monkeypatch.setattr(runtime_module, "load_context_windows", windows)
+
+    class Provider(CountingProvider):
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            response = await super().complete(request)
+            if summary_failure and request.provider_options.get("num_retries") == 0:
+                return response.model_copy(update={"content": []})
+            return response
+
+    provider = Provider()
+    runtime = build_runtime(
+        workspace_root=tmp_path,
+        agent_config=AgentConfig(
+            name="projection",
+            model="openai/test",
+            system="rules",
+            compaction={"input_budget_tokens": 10000},
+        ),
+        context_input=ContextBuildInput(
+            system=ContextSection(slots=[ContextSlot(name="rules", content="fixed")])
+        ),
+        provider=provider,
+        tool_registry=_registry(),
+        memory_service=MemoryService(SQLiteMemoryStore(tmp_path / "memory.db"))
+        if with_memory
+        else None,
+    )
+    activation = start_activation(initial_session_message_count=len(raw))
+    port = FakeRuntimeCommitPort(activation, messages=raw)
+    port.context_window = adopted
+    result = await runtime.execute(
+        activation, commits=port, cancellation=MutableCancellationSignal()
+    )
+    summaries = [
+        request for request in provider.requests if request.provider_options.get("num_retries") == 0
+    ]
+    assert summaries and not port.projection_commits
+    assert "A" * 2000 in "\n".join(request.messages[1].text for request in summaries)
+    assert port.messages[: len(raw)] == raw
+    if summary_failure:
+        assert result.outcome is RuntimeActivationOutcome.FAILED
+        assert port.context_window == adopted and port.compaction_commits == []
+    else:
+        assert result.outcome is RuntimeActivationOutcome.COMPLETED, result.error
+        assert port.compaction.covered_message_count == 3
+        assert port.context_window.result_projections == entries[1:]
+        assert [
+            block.text
+            for message in provider.requests[-1].messages
+            for block in message.tool_results
+        ] == [entries[1].text]

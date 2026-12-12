@@ -33,7 +33,7 @@ from iris.message import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from iris.runtime import AgentRuntime
+from iris.runtime import AgentRuntime, RuntimeStreamEvent
 from iris.store import InMemoryLifecycleStore, SQLiteStore
 from iris.tools import ToolRegistry
 
@@ -383,7 +383,9 @@ async def test_sqlite_projection_write_failure_preserves_old_summary_and_never_s
     assert after.messages[-1].text == "再次压缩"
     assert store.load_run("write-failed").usage.compaction.total_tokens == 11
     assert [
-        fact.kind for fact in publisher.facts if fact.kind.startswith("context.compaction")
+        fact.kind
+        for fact in publisher.facts
+        if isinstance(fact, RuntimeStreamEvent) and fact.kind.startswith("context.compaction")
     ] == ["context.compaction.started", "context.compaction.failed"]
     assert RunEventKind.CONTEXT_COMPACTED not in {
         event.kind for event in store.list_events("write-failed")

@@ -741,9 +741,14 @@ uses schema 12 and checkpoint version 4; old formats are rejected without migrat
 
 A new runtime without a memory service omits the saved overview from system messages during ordinary
 requests, HITL, and recovery. This does not mutate the saved window or add a session revision change;
-static memory and ordinary history remain available. Successful compaction while disabled commits an
-empty window in the existing transaction. Failure keeps the previous summary and window, while later
+static memory and ordinary history remain available. Successful compaction while disabled clears the
+overview and retains uncovered fixed result projections in the same transaction. Failure keeps the previous summary and window, while later
 requests continue to omit that overview.
+
+`StoreRuntimeCommitPort.commit_context_projection()` adopts a body-reduction batch before the main
+request. Window, session revision, and checkpoint update atomically while retaining the pending
+model step. Later runs and recovery replay adopted text; provider failure does not roll it back.
+Candidate planning and dynamic snapshots do not become window state.
 
 `memory.enabled` defaults to false. Enabling it registers Search/Fetch automatically; writes remain
 explicit. Disabled memory does not attach an injected service; enabled memory preserves that service's

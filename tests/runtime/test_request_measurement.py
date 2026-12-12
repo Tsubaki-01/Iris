@@ -27,14 +27,15 @@ def test_unchanged_projection_preserves_request_and_its_measurement(trigger: int
     provider = CountingProvider()
     request = LLMRequest(model="test", messages=[Msg.user("required")])
     measured = measure_request(request, provider.estimate_input_tokens)
-    projected, _ = project_context_request(
+    planned = project_context_request(
         measured,
         source_indices={},
         config=ContextPolicyConfig(),
         trigger_tokens=trigger,
+        target_tokens=trigger * 3 // 4,
         estimate_input_tokens=provider.estimate_input_tokens,
     )
-    assert projected is measured
+    assert planned.measured is measured
     assert provider.estimates == [request]
 
 
@@ -47,16 +48,18 @@ def test_optional_changes_return_the_exact_last_measured_candidate() -> None:
         messages=[Msg.user("required"), render_context_snapshot(snapshot)],
         tools=[{"name": "extra", "input_schema": {}}],
     )
-    projected, selected = project_context_request(
+    planned = project_context_request(
         measure_request(request, provider.estimate_input_tokens),
         source_indices={},
         config=ContextPolicyConfig(),
         trigger_tokens=1,
+        target_tokens=0,
         estimate_input_tokens=provider.estimate_input_tokens,
         snapshot=snapshot,
         select_optional=True,
         optional_tool_names=("extra",),
     )
+    projected, selected = planned.measured, planned.snapshot
     assert len(provider.estimates) == 3
     assert projected.request is provider.estimates[-1]
     assert projected.input_tokens == CountingProvider().estimate_input_tokens(projected.request)
@@ -66,10 +69,10 @@ def test_optional_changes_return_the_exact_last_measured_candidate() -> None:
 
 
 @pytest.mark.asyncio
-async def test_low_pressure_measures_the_complete_source_request_only_once() -> None:
+async def test_low_pressure_measures_the_complete_source_request_only_once(tmp_path: Path) -> None:
     """source 先装配一次；未减载时压缩入口复用该请求的计量。"""
     provider, source = CountingProvider(), Source()
-    runtime = _source_runtime(source, provider)
+    runtime = _source_runtime(tmp_path, source, provider)
     activation = start_activation(input="question")
     result = await runtime.execute(
         activation,
@@ -103,7 +106,7 @@ async def test_compaction_reuses_selected_memory_request_measurement(
 
     monkeypatch.setattr(runtime_module, "load_context_windows", windows)
     provider = _ThresholdProvider(95000, 70000)
-    runtime = _runtime(provider)
+    runtime = _runtime(tmp_path, provider)
     runtime.environment.memory_service = MemoryService(SQLiteMemoryStore(tmp_path / "memory.db"))
     raw = [Msg.user("old question"), Msg.assistant("old answer")]
     activation = start_activation(input="current", initial_session_message_count=len(raw))

@@ -137,7 +137,7 @@ schema v12 包含：
 非负；`sessions.forked_from_run_id` 可空并引用来源 `agent_runs.run_id`。
 
 `session_messages` 的 `(session_id, ordinal)` composite primary key 已覆盖有序读取，不额外增加
-index。session revision 随非空原文 delta 或摘要投影提交推进，不等于 message count。
+index。session revision 随非空原文 delta、正文投影或摘要投影提交推进，不等于 message count。
 
 SQLite 连接/序列化/腐坏 row 错误映射为带 `path` 和 `operation` context 的
 `IrisRunPersistenceError`；预期 facts 已变化或数据库约束竞争使用 lifecycle conflict/state
@@ -163,6 +163,14 @@ full 包含核心事实与知识范围，navigation 仅包含知识范围。
 通过该 revision 关联窗口。空消息初始化仍推进一次，消息与窗口同时变化也只推进一次。
 来源只是历史元数据，工具读取范围仍由当前 runner 配置决定。
 
+### 正文投影采用
+
+`commit_context_projection(CommitContextProjection)` 在主请求发送前，将新增的固定文字记录追加到
+`context_window.result_projections`。复用 `context_window_json`，不改变 schema。两种 store 共用
+`_context_projection.py` 的状态检查与增量合并；同一地址不能覆盖。session/run revision 与
+checkpoint sequence 一起推进，原文、memory 背景、cursor、usage 和 pending reservation 保持不变，
+回执没有事件。SQLite 任一写入失败整体回滚；已提交记录跨后续 Run 和恢复重放。
+
 ### 摘要用量与历史投影
 
 `record_compaction_usage(RecordCompactionUsage)` 在当前 activation fence 和 run CAS 下累加
@@ -175,6 +183,7 @@ child run 的用量不复制到 parent。
 追加一个 `context.compacted` 事件。原文、cursor、主步骤 reservation 和 usage 保持不变。
 它检查选区时的 session revision、activation fence、取消事实及覆盖范围前移，工具切点和
 token 额度由 runtime 负责。事件只含覆盖条数和前后输入估算，不含摘要正文。
+Runtime 传入的窗口已移除摘要覆盖区的正文投影，并保留未覆盖后缀的固定文字。
 取消、候选失败或 CAS 冲突时保留旧窗口；SQLite 后续写入失败时，摘要和窗口一起回滚。
 
 摘要已提交、主响应尚未提交时，恢复仍使用该摘要、窗口与原 pending reservation。两条 mutation

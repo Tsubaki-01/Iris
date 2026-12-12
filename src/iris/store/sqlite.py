@@ -94,6 +94,7 @@ from ..lifecycle.store import (
     AdmitChildRun,
     ClaimToolCall,
     CommitCompaction,
+    CommitContextProjection,
     CommitModelStep,
     CommitRunInput,
     CommitToolResult,
@@ -126,6 +127,7 @@ from ..lifecycle.transitions import (
 from ..message.message import Msg, TextBlock
 from ..tools.base import ToolErrorInfo, ToolResult
 from ._compaction import add_compaction_usage, validate_compaction_commit
+from ._context_projection import append_result_projections, validate_context_commit
 from ._navigation import child_run_page, run_page, session_page
 from ._serialization import jsonable as _jsonable
 from ._session_history import (
@@ -879,6 +881,10 @@ class SQLiteStore:
     def commit_compaction(self, command: CommitCompaction) -> RunCommit:
         """原子替换摘要投影、checkpoint 与对应事件。"""
         return self._mutate("commit_compaction", command, self._commit_compaction)
+
+    def commit_context_projection(self, command: CommitContextProjection) -> RunCommit:
+        """原子采用正文增量与相同执行位置的 checkpoint。"""
+        return self._mutate("commit_context_projection", command, self._commit_context_projection)
 
     def claim_tool_call(self, command: ClaimToolCall) -> RunCommit:
         return self._mutate(
@@ -1977,6 +1983,48 @@ class SQLiteStore:
         )
         self._update_run(connection, run, updated, checkpoint.session_revision)
         return RunCommit(run=updated, checkpoint=checkpoint, events=())
+
+    def _commit_context_projection(
+        self, connection: sqlite3.Connection, command: CommitContextProjection
+    ) -> RunCommit:
+        """复用窗口 JSON 与既有 CAS，正文采用不产生额外运行事件。"""
+        operation = "commit_context_projection"
+        run = self._require_active(connection, command, operation=operation)
+        session = self._require_history_preconditions(
+            connection, run, command.expected_session_revision, operation=operation
+        )
+        checkpoint = self._require_checkpoint(connection, run.run_id, operation=operation)
+        validate_context_commit(run, checkpoint, command.checkpoint)
+        revision = session.revision + 1
+        _validate_checkpoint_replacement(
+            run, checkpoint, command.checkpoint, command.activation_id, revision, run.usage
+        )
+        window = append_result_projections(
+            cast(SessionContextWindow, session.context_window), command.additions
+        )
+        updated = _replace_run(
+            run,
+            revision=run.revision + 1,
+            checkpoint_sequence=command.checkpoint.sequence,
+            updated_at=command.now,
+        )
+        changed = _execute(
+            connection,
+            "UPDATE sessions SET revision = ?, context_window_json = ?, updated_at = ? "
+            "WHERE session_id = ? AND revision = ?",
+            (
+                revision,
+                _dump_json(window),
+                command.now.isoformat(),
+                session.session_id,
+                session.revision,
+            ),
+        )
+        if changed.rowcount != 1:
+            raise IrisRunConflictError("session revision 已变化", session_id=session.session_id)
+        self._update_run(connection, run, updated, revision)
+        self._update_checkpoint(connection, checkpoint, command.checkpoint, command.now)
+        return RunCommit(run=updated, session_revision=revision, checkpoint=command.checkpoint)
 
     def _commit_compaction(
         self,

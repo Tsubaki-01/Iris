@@ -21,6 +21,7 @@ from ..lifecycle import (
     CheckpointResumability,
     ClaimToolCall,
     CommitCompaction,
+    CommitContextProjection,
     CommitModelStep,
     CommitRunInput,
     CommitToolResult,
@@ -49,6 +50,7 @@ from ..runtime import (
     ModelStepReservation,
     RuntimeCommitPort,
     RuntimeCompactionCommit,
+    RuntimeContextProjectionCommit,
     RuntimeCursor,
     RuntimeModelStepCommit,
     RuntimeRunInputCommit,
@@ -264,6 +266,28 @@ class StoreRuntimeCommitPort(RuntimeCommitPort):
             )
         )
         self._accept(stored)
+
+    def commit_context_projection(self, commit: RuntimeContextProjectionCommit) -> RuntimeCursor:
+        """把最终选中的正文增量与精确 checkpoint 一次交给 store。"""
+        self._require_writable()
+        self._require_cursor(commit.cursor_before)
+        checkpoint = self._next_checkpoint(
+            cursor=commit.cursor_before,
+            usage=self._run.usage,
+            session_revision=commit.expected_session_revision + 1,
+        )
+        stored = self._store.commit_context_projection(
+            CommitContextProjection(
+                run_id=self._run.run_id,
+                expected_run_revision=self._run.revision,
+                activation_id=self._activation_id,
+                expected_session_revision=commit.expected_session_revision,
+                additions=commit.additions,
+                checkpoint=checkpoint,
+                now=self._clock(),
+            )
+        )
+        return self._accept_checkpoint(stored, checkpoint, commit.cursor_before)
 
     def commit_compaction(self, commit: RuntimeCompactionCommit) -> RuntimeCursor:
         """安装选中快照的摘要，不消费或重新开放模型步 reservation。"""

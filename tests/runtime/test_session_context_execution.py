@@ -186,20 +186,22 @@ async def test_memory_allowance_cannot_use_body_savings_triggered_only_by_full_w
     source_indices = {id(message): index for index, message in enumerate(history)}
     base = measure_request(base_request, provider.estimate_input_tokens)
     full_candidate = measure_request(full_request, provider.estimate_input_tokens)
-    projected_base, _ = project_context_request(
+    projected_base = project_context_request(
         base,
         source_indices=source_indices,
         config=config.context_policy,
         trigger_tokens=config.compaction.trigger_tokens,
+        target_tokens=config.compaction.prune_target_tokens,
         estimate_input_tokens=provider.estimate_input_tokens,
-    )
-    projected_full, _ = project_context_request(
+    ).measured
+    projected_full = project_context_request(
         full_candidate,
         source_indices=source_indices,
         config=config.context_policy,
         trigger_tokens=config.compaction.trigger_tokens,
+        target_tokens=config.compaction.prune_target_tokens,
         estimate_input_tokens=provider.estimate_input_tokens,
-    )
+    ).measured
     assert base.input_tokens < config.compaction.trigger_tokens <= full_candidate.input_tokens
     assert projected_base is base
     assert projected_full.request.messages[2].tool_results[0].text != body

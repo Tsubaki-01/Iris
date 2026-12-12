@@ -184,8 +184,8 @@ source 会在装配时报 `IrisConfigError`。
 空快照明确表示当前无已提供状态。它不改写稳定 system、原始任务、已归档 BCI 或 durable
 history，也不进入摘要原料。需要后续精确回读的内容应先由宿主通过工具结果或文件保存。
 
-低于压力线时保留全部贡献。达到压力线后，先尝试精确重复正文折叠，再依次移除宿主显式
-标为 `required=False` 的贡献，再撤下可选 deferred 工具定义，最后短化旧工具正文；仍不足时
+低于压力线时保留全部贡献。达到压力线后，先移除宿主显式标为 `required=False` 的尾部贡献，
+再批量折叠重复并短化旧工具正文，最后按需要撤下可选 deferred 工具定义；仍不足时
 进入原有 LLM compaction。
 required 条目保持，priority 较低者先移除，相同 priority 时后返回者先移除。每次变动重算
 完整请求，包含静态上下文、历史、动态消息、模型选项与工具定义。模型不能按正文语义
@@ -254,33 +254,35 @@ metadata 一起保留或退出，runtime 不解释协议重放字段。剩余图
 取回提示写回 durable message；提示作为独立 `TextBlock` 追加，原有数据块顺序保持不变。
 引用和 `context_read/search` 工具定义一并进入完整请求计量。
 
-[`_context_projection.py`](./_context_projection.py) 的 `project_context_request()` 在完整请求
-达到既有 80% trigger 时，先折叠精确重复工具正文，再选择可选动态贡献与 deferred 工具定义，
-最后从旧到新短化 observation 结果；正文替换只有让完整 `LLMRequest` 的 token 估算实际下降才采用。
-低于 trigger 即停止，已足够时不调用摘要模型。单次大结果仍由 artifact
-处理；这里同时处理多轮中型输出累积造成的压力。
+[`_context_projection.py`](./_context_projection.py) 的 `project_context_request()` 先重放窗口已采用
+的正文；完整请求达到 80% trigger 后，先移除尾部可选动态贡献，再折叠重复并短化旧 observation，
+尽力降到 60% 目标。候选耗尽但已低于 trigger 也可采用。仍有压力才撤下可选 deferred 定义；
+仍未解除则丢弃新正文候选，将已选工具和旧固定视图交给摘要。每项正文替换都须让完整请求估算
+实际下降；单次大结果仍由 artifact 处理。
 
 - 资格来自执行时保存的 `metadata.extra.context_retention="observation"`，不是当前工具目录。
   错误、未闭合调用、keep 结果、用户和 assistant 文字、summary 与任务锚点不被短化。
 - 默认保留最近两个已闭合工具批次；一批是 assistant 的完整 calls 与对应 results，普通消息
   不算工具批次。该保护只用于确定性裁剪，不增加 LLM 摘要的硬保留条件。
 - 精确判等使用已保存的规范工具名、key 排序后的 JSON 参数及完整内联文字投影。保留最新代表和
-  近期保护组；较早副本换成明确的代表 ref 与本次原文 ref。不同结果、artifact 预览或文件路径
+  近期保护组；较早副本只引用本次结果自己的原文 ref。不同结果、artifact 预览或文件路径
   不作为相等证据，也不为判等读取大文件。每次工具调用照常执行，所有 call/result 均保留。
   含 `ImageBlock` 的结果不参与文字判重，即使文字或图片路径相同。
 - 旧结果预览默认 512 字符，分配给正文 head 384 / tail 128；说明和稳定 ref 额外计入请求。
   已 offload 的长预览也可短化，但实际保留的去重代表不会再被短化。短化只合并替换文字，
   图片及其相对顺序保持，候选完整请求的重新计量仍包含视觉成本。
 
-正文裁剪要求最终工具集合中可见 `context_read`，且模型配置与本次 request_options 合并后的
+新增正文裁剪要求最终工具集合中可见 `context_read`，且模型配置与本次 request_options 合并后的
 effective `tool_choice` 允许调用它。`include_tools=false`、`tool_choice="none"`、隐藏回读
-工具或强制另一具体工具时跳过裁剪；强制 `context_read` 本身仍可裁剪。原有 LLM
-compaction 不因此关闭。
+工具或强制另一具体工具时不新增裁剪；强制 `context_read` 本身仍可裁剪。已有投影始终重放，
+context policy 开关与预览配置仅控制新批次。原有 LLM compaction 不因此关闭。
 
-主请求、候选摘要切点和压缩后的最终请求使用同一个投影入口，每个候选重新确定可见正文
-中的重复代表。投影只 copy-on-write 修改派生正文，不写原始消息、session revision、checkpoint
-或裁剪列表；restart/fork 从各自历史重算。摘要原料仍是未裁剪的已归档原文，大结果只保留其
-已有预览与 ref，不自动扫描全部 artifact。
+规划返回 `ContextProjectionResult(measured, snapshot, additions)`。主请求发送前通过
+`commit_context_projection(RuntimeContextProjectionCommit)` 将新增记录存入窗口，并同步
+session revision 与 checkpoint，保持 cursor/reservation/usage。相同结果不再次改写；重启和
+后续 Run 重放固定文字，fork 创建自己的新窗口。摘要切点候选只调用 `replay_context_request()`，
+不规划新裁剪；摘要成功删除已覆盖记录并保留尾部记录。摘要原料仍是未裁剪的已归档原文，
+大结果只保留已有预览与 ref，不自动扫描全部 artifact。
 
 新摘要原料只取本次后缀中新增覆盖的原文；Capture 使用完整消息总数，而非后缀长度。
 公开完整历史和回读接口保持原义。无摘要时后缀仍是完整历史；Fork 仍一次复制并返回完整
@@ -492,7 +494,8 @@ Service 存在时，普通新 run、工具循环、steer、HITL 与输入提交�
 `RuntimeEnvironment.memory_service is None` 时只省略概览，即使 session 保存着旧概览也不追加。
 普通请求与恢复不因此读取或改写窗口，也不额外
 推进 session revision；静态 memory、BCI 和包含既有工具结果的普通历史继续保留。成功压缩沿
-原事务一起提交新摘要与空窗口；失败保留旧摘要和窗口，后续无 Service 请求仍屏蔽该概览。
+原事务一起提交新摘要、清空概览并保留未覆盖后缀的正文投影；失败保留旧摘要和窗口，
+后续无 Service 请求仍屏蔽该概览。
 
 `full` 包含核心事实与知识范围，`navigation` 仅包含知识范围。全部 namespace、状态警告、
 实际工具指引和包装共享 `floor(compaction.input_budget_tokens * memory.overview.system_budget_ratio)`
@@ -518,9 +521,8 @@ full/base 的专用额度差额使用同形、未裁剪的历史计算；压缩�
 字符上限，不写入消息历史。`context.yaml` 中的静态 memory slot 保持原位置。成功压缩把新摘要、
 实际新窗口、checkpoint 和事件一起提交，随后的主请求立即使用该窗口；失败或取消保留旧窗口。
 
-模型指引以当前概览为长期记忆范围：未提及的主题默认没有，不搜索这些主题；已覆盖且相关时
-按需读取。缺概览或无 mirror 时仍正常聊天，但本窗口不使用长期记忆。程序不执行数据库主题
-拦截；覆盖主题下的 Search/Fetch 可读取当前最新条目。工具说明仅列实际启用的
+模型指引将概览作为导航；问题涉及历史时，缺概览或主题未被提及仍可按问题查询。
+Search/Fetch 读取当前最新条目，不受概览主题范围限制。工具说明仅列实际启用的
 `memory_search`/`memory_fetch`，尊重 `include_tools`；仅 Fetch 时按已知 ID 读取。窗口中的
 说明保持稳定，执行时仍使用当前工具注册表和权限。Search/Fetch 结果沿普通工具历史与压缩处理。
 

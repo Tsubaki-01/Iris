@@ -82,7 +82,7 @@ from ._compaction_summary import (
     serialize_history,
 )
 from ._context_diagnostics import ContextPreparationRecorder
-from ._context_projection import project_context_request
+from ._context_projection import project_context_request, replay_context_request
 from ._context_refs import with_context_refs
 from ._prompts import render_prompt, snapshot_prompts
 from ._request_measurement import MeasuredRequest, measure_request
@@ -91,6 +91,7 @@ from .commit import (
     CommitPortToolEffectGuard,
     RuntimeCommitPort,
     RuntimeCompactionCommit,
+    RuntimeContextProjectionCommit,
     RuntimeModelStepCommit,
     RuntimeRunInputCommit,
     RuntimeSuspension,
@@ -1384,33 +1385,21 @@ class AgentRuntime:
                     for index, message in model_snapshot.protected_prefix_messages
                 )
                 tool_selection = self._select_tools(snapshot, activation.options)
+                current_window = cast(SessionContextWindow, snapshot.header.context_window)
                 request, context_output = self._build_model_request(
                     history=project_history(model_snapshot, snapshot.compaction),
                     options=activation.options,
-                    context_window=cast(SessionContextWindow, snapshot.header.context_window),
+                    context_window=current_window,
                     tool_selection=tool_selection,
                 )
 
-                def project_request(
-                    candidate: MeasuredRequest,
-                    *,
-                    select_optional: bool = False,
-                    candidate_only: bool = False,
-                ) -> MeasuredRequest:
-                    nonlocal context_snapshot
-                    projected, context_snapshot = project_context_request(
+                def replay_request(candidate: MeasuredRequest) -> MeasuredRequest:
+                    return replay_context_request(
                         candidate,
                         source_indices=source_indices,
-                        config=self.environment.agent_config.context_policy,
-                        trigger_tokens=self.environment.agent_config.compaction.trigger_tokens,
+                        projections=current_window.result_projections,
                         estimate_input_tokens=self.environment.provider.estimate_input_tokens,
-                        snapshot=context_snapshot,
-                        select_optional=select_optional,
-                        optional_tool_names=tool_selection.optional_names,
-                        diagnostics=preparation,
-                        candidate_only=candidate_only,
                     )
-                    return projected
 
                 def build_request(history: list[Msg]) -> MeasuredRequest:
                     messages = self.environment.assembler.build_conversation(
@@ -1418,11 +1407,10 @@ class AgentRuntime:
                         history=history,
                         current_input=None,
                     ).messages
-                    return project_request(
+                    return replay_request(
                         self._measure_model_request(
                             request.model_copy(update={"messages": messages}), context_snapshot
                         ),
-                        candidate_only=True,
                     )
 
                 initial = self._measure_model_request(request, context_snapshot)
@@ -1447,7 +1435,20 @@ class AgentRuntime:
                     )
                 )
                 preparation.record("assemble", None, initial.input_tokens, decisions=required)
-                measured = project_request(initial, select_optional=True)
+                projection = project_context_request(
+                    initial,
+                    source_indices=source_indices,
+                    config=self.environment.agent_config.context_policy,
+                    trigger_tokens=self.environment.agent_config.compaction.trigger_tokens,
+                    target_tokens=self.environment.agent_config.compaction.prune_target_tokens,
+                    projections=current_window.result_projections,
+                    estimate_input_tokens=self.environment.provider.estimate_input_tokens,
+                    snapshot=context_snapshot,
+                    select_optional=True,
+                    optional_tool_names=tool_selection.optional_names,
+                    diagnostics=preparation,
+                )
+                measured, context_snapshot = projection.measured, projection.snapshot
                 request = measured.request
                 tool_selection = ToolContextSelection(
                     tuple(tool.name for tool in request.tools),
@@ -1462,9 +1463,7 @@ class AgentRuntime:
                 compacted = await self._compact_request(
                     measured=measured,
                     build_request=build_request,
-                    project_request=lambda candidate: project_request(
-                        candidate, candidate_only=True
-                    ),
+                    project_request=replay_request,
                     model_snapshot=model_snapshot,
                     context_snapshot=context_snapshot,
                     tool_selection=tool_selection,
@@ -1500,6 +1499,32 @@ class AgentRuntime:
                     )
                 )
 
+            if projection.additions:
+                try:
+                    commits.commit_context_projection(
+                        RuntimeContextProjectionCommit(
+                            cursor_before=cursor,
+                            expected_session_revision=snapshot.header.revision,
+                            additions=projection.additions,
+                        )
+                    )
+                except Exception as exc:
+                    self.environment.observability.error(prepare_span, exc)
+                    return preparation.stop(_failed_activation(cursor, exc))
+                preparation.record(
+                    "projection_commit",
+                    compacted.input_tokens,
+                    compacted.input_tokens,
+                    decisions=tuple(
+                        ContextDecision(
+                            "observation",
+                            f"result:{item.message_index}:{item.block_index}",
+                            "replaced",
+                            "projection_adopted",
+                        )
+                        for item in projection.additions
+                    ),
+                )
             preparation.ready(
                 compacted,
                 tuple(item.key for item in context_snapshot.contributions)
@@ -1916,6 +1941,13 @@ class AgentRuntime:
                     tool_selection=tool_selection,
                 )
                 candidate = project_request(candidate)
+            retained_projections = tuple(
+                item for item in current_window.result_projections if item.message_index >= end
+            )
+            if retained_projections:
+                next_window = next_window.model_copy(
+                    update={"result_projections": retained_projections}
+                )
             after = candidate.input_tokens
             stopped = _compaction_stop(cursor, commits, cancellation, operation_deadline)
             if stopped is not None:

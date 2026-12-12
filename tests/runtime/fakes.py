@@ -35,6 +35,7 @@ from iris.runtime import (
     RuntimeActivationInput,
     RuntimeApprovedToolCall,
     RuntimeCompactionCommit,
+    RuntimeContextProjectionCommit,
     RuntimeCursor,
     RuntimeEnvironment,
     RuntimeMessageAssembler,
@@ -49,6 +50,7 @@ from iris.runtime import (
     ToolBridge,
     ToolCallClaim,
 )
+from iris.store._context_projection import append_result_projections
 from iris.store._session_projection import advance_session_read_state, protected_run_indices
 from iris.tools import (
     DefaultPermissionPolicy,
@@ -154,6 +156,7 @@ class FakeRuntimeCommitPort:
         )
         self.compaction_usages: list[TokenUsage] = []
         self.compaction_commits: list[RuntimeCompactionCommit] = []
+        self.projection_commits: list[RuntimeContextProjectionCommit] = []
         self.tool_commits: list[RuntimeToolResultCommit] = []
         self.suspensions: list[RuntimeSuspension] = []
         self.claims: dict[str, tuple[RuntimeToolCall, ToolCallClaim]] = {}
@@ -252,6 +255,18 @@ class FakeRuntimeCommitPort:
         """记录每个摘要响应独立提交的用量。"""
         self._record("record_compaction_usage")
         self.compaction_usages.append(usage)
+
+    def commit_context_projection(self, commit: RuntimeContextProjectionCommit) -> RuntimeCursor:
+        """模拟发送前采用，保持模型 reservation。"""
+        self._record("commit_context_projection")
+        self._require_cursor(commit.cursor_before)
+        if commit.expected_session_revision != self._revision:
+            raise IrisRunConflictError("fake port 投影快照 revision 不匹配")
+        assert self.context_window is not None
+        self.context_window = append_result_projections(self.context_window, commit.additions)
+        self._revision += 1
+        self.projection_commits.append(commit)
+        return self.cursor
 
     def commit_compaction(self, commit: RuntimeCompactionCommit) -> RuntimeCursor:
         """更新摘要与 session revision，保持 pending reservation。"""

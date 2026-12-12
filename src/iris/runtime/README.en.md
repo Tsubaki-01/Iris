@@ -222,9 +222,9 @@ It changes neither the stable system
 message, original task, archived BCI, nor durable history, and is not summary material. Hosts preserve
 content needed for later exact recall through tool results or files.
 
-All contributions remain below the pressure threshold. Under pressure, runtime first tries exact
-duplicate body folding, then removes explicitly `required=False` contributions and optional deferred
-tool definitions, then shortens old tool bodies before existing LLM compaction. Required entries remain. Lower
+All contributions remain below the pressure threshold. Under pressure, runtime first removes
+explicitly `required=False` tail contributions, then folds duplicates and shortens old tool bodies,
+then removes optional deferred definitions if needed before LLM compaction. Required entries remain. Lower
 priorities are removed first; ties remove later entries first. Each change remeasures the complete
 request, including static context, history, the snapshot, model options, and tool definitions. The model
 does not decide from text semantics which host constraints may be dropped.
@@ -312,13 +312,12 @@ the retrieval notice in durable messages. Notices append a separate `TextBlock`,
 data blocks in order. Notices and `context_read/search` tool definitions both enter full
 request estimation.
 
-[`_context_projection.py`](./_context_projection.py)'s `project_context_request()` runs when the
-complete request reaches the existing 80% trigger. It first folds exact duplicate tool bodies, then
-selects optional dynamic contributions and deferred tool definitions, then shortens older observation results in history order.
-Body replacements are accepted only when the full `LLMRequest` token estimate decreases. Reduction
-stops below the trigger, avoiding a summary call when enough space has been
-reclaimed. Artifacts still handle individual large outputs; this projection also handles accumulated
-medium-sized results across many calls.
+[`_context_projection.py`](./_context_projection.py)'s `project_context_request()` first replays adopted
+bodies. At the 80% trigger it removes optional tail context, then folds duplicates and shortens old
+observations toward a 60% target. An exhausted batch below the trigger is also accepted. Optional
+deferred definitions are removed only if pressure remains. If that still fails, new body candidates
+are discarded and compaction receives the selected tools and existing fixed view. Each replacement
+must reduce the full request estimate. Artifacts still handle individual large outputs.
 
 - Eligibility comes from saved `metadata.extra.context_retention="observation"`, not today's tool
   registry. Errors, unclosed calls, keep results, user/assistant text, summaries, and task anchors are
@@ -328,7 +327,7 @@ medium-sized results across many calls.
   deterministic reduction and does not add a hard retention requirement to LLM summarization.
 - Exact equality uses the saved canonical tool name, key-sorted JSON arguments, and complete inline
   text projection. The newest representative and recent protected batches remain full; older copies receive
-  explicit representative and original-result refs. Changed results, artifact previews, and paths
+  their own original-result refs. Changed results, artifact previews, and paths
   are not equality evidence, and comparison does not read large files. Every tool call still executes
   and every call/result remains present.
   Results containing `ImageBlock` never participate in text deduplication, even when their text or
@@ -339,16 +338,18 @@ medium-sized results across many calls.
   only text while preserving images and their relative order; complete candidate measurements still
   include visual cost.
 
-Reduction requires a visible `context_read` tool definition and an effective `tool_choice`, after combining
+New reductions require a visible `context_read` tool definition and an effective `tool_choice`, after combining
 model configuration with per-run request_options, that permits calling it. It is skipped when
 `include_tools=false`, `tool_choice="none"`, the read tool is hidden, or a different tool is
-forced. Forcing `context_read` itself still permits reduction. Existing LLM compaction remains available.
+forced. Forcing `context_read` itself still permits reduction. Existing projections are always replayed;
+policy and preview settings govern new batches. Existing LLM compaction remains available.
 
-The main request, candidate summary cuts, and final post-compaction request share the same projection
-entry point. Each candidate recomputes representatives from its visible original bodies. Projection
-copies changed bodies without writing raw history, session revisions, checkpoints, or a pruning log;
-restart/fork recomputes from its own history. Summary material remains the unpruned archived text;
-large results retain their existing previews and refs without scanning every artifact.
+Planning returns `ContextProjectionResult(measured, snapshot, additions)`. Before the main request,
+`commit_context_projection(RuntimeContextProjectionCommit)` stores new records in the window and
+advances session/checkpoint revisions without changing cursor, reservation, or usage. Adopted bodies
+remain fixed across later runs and restart; forks initialize their own window. Summary candidates
+only call `replay_context_request()`. Successful compaction removes covered records and retains tail
+records. Summary material remains the unpruned archived text, with existing artifact previews and refs.
 
 New summaries consume only the newly covered portion of the raw suffix. Capture uses the complete
 message count, not the suffix length. Public full-history and recall APIs retain their meaning.
@@ -597,7 +598,8 @@ When `RuntimeEnvironment.memory_service is None`, only the overview is omitted, 
 retains a previous overview. Ordinary requests and recovery
 do not read or rewrite that window or advance the session revision just to suppress it. Static memory,
 BCI, and ordinary history, including prior tool results, remain available. Successful compaction
-commits the new summary and an empty window in the existing transaction. Failure preserves the previous
+commits the new summary, clears the overview, and retains uncovered fixed result projections in the
+existing transaction. Failure preserves the previous
 summary and window, while subsequent requests without a service continue to omit the overview.
 
 `full` includes core facts and knowledge scope; `navigation` includes only knowledge scope.
@@ -633,10 +635,9 @@ its original position. Successful compaction commits the new summary, adopted wi
 and event together, and the next main request uses that window immediately. Failure or cancellation
 preserves the previous window.
 
-Instructions define long-term memory scope through the current overview: unmentioned topics are
-treated as absent and are not searched; covered relevant topics may be read as needed. Chat remains
-available without an overview or mirror, but the window does not use long-term memory. There is no
-database topic filter, so Search/Fetch can read current records within covered topics. Guidance lists
+Instructions use the overview for navigation. Questions about past facts may search even when the
+overview is absent or omits the topic. Search/Fetch read current records without an overview topic
+restriction. Guidance lists
 only enabled `memory_search`/`memory_fetch` tools and respects `include_tools`; Fetch alone reads known
 IDs. Window guidance stays fixed while execution uses the current registry and permissions.
 Search/Fetch results follow ordinary tool-history and compaction rules.

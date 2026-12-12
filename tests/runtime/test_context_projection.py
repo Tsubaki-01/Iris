@@ -10,7 +10,7 @@ from fakes import history_snapshot
 from iris.agents import ContextPolicyConfig
 from iris.command import CommandBinding, CommandConfig, CommandEnvironment, CommandMode
 from iris.command.native import NativeCommandService
-from iris.lifecycle import SessionCompaction
+from iris.lifecycle import SessionCompaction, SessionToolResultProjection
 from iris.message import (
     ImageBlock,
     ImageFileRef,
@@ -20,7 +20,7 @@ from iris.message import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from iris.runtime._context_projection import project_context_request
+from iris.runtime._context_projection import project_context_request, replay_context_request
 from iris.runtime._request_measurement import measure_request
 from iris.runtime.compaction import project_history
 from iris.tools import ExecCommandTool, RunPythonTool
@@ -66,7 +66,7 @@ def _estimate(request: LLMRequest) -> int:
 def _project(
     messages: list[Msg],
     *,
-    trigger: int = 100,
+    trigger: int | None = None,
     recent: int = 2,
     preview: int = 16,
     choice: str | dict | None = None,
@@ -85,9 +85,10 @@ def _project(
         config=ContextPolicyConfig(
             preserve_recent_tool_groups=recent, old_result_preview_chars=preview
         ),
-        trigger_tokens=trigger,
+        trigger_tokens=trigger if trigger is not None else estimate(request) * 9 // 10,
+        target_tokens=0,
         estimate_input_tokens=estimate,
-    )[0].request
+    ).measured.request
 
 
 def test_exact_duplicates_keep_real_pairs_recent_batches_and_raw() -> None:
@@ -97,8 +98,8 @@ def test_exact_duplicates_keep_real_pairs_recent_batches_and_raw() -> None:
     before = [message.model_dump() for message in raw]
     projected = _project(raw)
     results = [block for message in projected.messages for block in message.tool_results]
-    assert "重复正文见 result:5:0" in results[0].text
-    assert "本次原文 result:1:0" in results[0].text
+    assert "重复正文已折叠" in results[0].text
+    assert "原文：result:1:0" in results[0].text
     assert [block.text for block in results[1:]] == [body, body]
     assert sum(len(message.tool_calls) for message in projected.messages) == 3
     assert len(results) == 3
@@ -170,7 +171,8 @@ def test_aliases_use_saved_canonical_name_and_json_key_order() -> None:
         ],
         recent=0,
     )
-    assert "重复正文见 result:3:0" in projected.messages[2].tool_results[0].text
+    assert "重复正文已折叠" in projected.messages[2].tool_results[0].text
+    assert "原文：result:1:0" in projected.messages[2].tool_results[0].text
     assert projected.messages[4].tool_results[0].text == body
 
 
@@ -191,7 +193,7 @@ def test_nonduplicates_and_protected_results_do_not_fold(kind: str) -> None:
     raw = [*first, *last]
     projected = _project(raw, recent=0, preview=10000)
     assert all(
-        "重复正文见" not in block.text
+        "重复正文已折叠" not in block.text
         for message in projected.messages
         for block in message.tool_results
     )
@@ -206,7 +208,7 @@ def test_unique_old_results_shorten_but_actual_duplicate_representative_stays() 
     raw = [*_batch(duplicate), *_batch(duplicate), *_batch(unique)]
     projected = _project(raw, recent=0, preview=8)
     results = [block for message in projected.messages for block in message.tool_results]
-    assert "重复正文见" in results[0].text
+    assert "重复正文已折叠" in results[0].text
     assert results[1].text == duplicate
     assert "原文：result:5:0" in results[2].text
     assert "预览：HEADmi" in results[2].text and results[2].text.endswith("IL")
@@ -251,18 +253,21 @@ def test_low_pressure_and_token_nonbenefit_keep_request() -> None:
     assert _project(raw, recent=0, estimate=lambda request: 1000).messages[1:] == raw
 
 
-def test_each_compaction_candidate_recomputes_representatives_at_original_indices() -> None:
-    """候选只剩唯一结果时解除代表保护，但其 ref 仍是原始位置。"""
+def test_compaction_candidates_only_replay_adopted_original_positions() -> None:
+    """摘要切点只过滤已退出的投影，候选中的剩余文字始终相同。"""
     body = "unchanged" * 200
     raw = [*_batch(body), *_batch(body), *_batch(body)]
     indices = {id(message): index for index, message in enumerate(raw)}
+    projection = SessionToolResultProjection(
+        message_index=5, block_index=0, text="已采用文字；原文：result:5:0"
+    )
 
     def candidate(end: int) -> LLMRequest:
         history = project_history(
             history_snapshot(raw, initial_count=len(raw)),
             SessionCompaction(summary="summary", covered_message_count=end),
         )
-        return project_context_request(
+        return replay_context_request(
             measure_request(
                 LLMRequest(
                     model="test",
@@ -272,17 +277,15 @@ def test_each_compaction_candidate_recomputes_representatives_at_original_indice
                 _estimate,
             ),
             source_indices=indices,
-            config=ContextPolicyConfig(preserve_recent_tool_groups=0, old_result_preview_chars=0),
-            trigger_tokens=100,
+            projections=(projection,),
             estimate_input_tokens=_estimate,
-        )[0].request
+        ).request
 
     earlier = candidate(2)
-    assert "重复正文见 result:5:0" in earlier.messages[2].tool_results[0].text
-    assert earlier.messages[4].tool_results[0].text == body
+    assert earlier.messages[2].tool_results[0].text == body
+    assert earlier.messages[4].tool_results[0].text == projection.text
     later = candidate(4)
-    assert "原文：result:5:0" in later.messages[2].tool_results[0].text
-    assert "重复正文见" not in later.messages[2].tool_results[0].text
+    assert later.messages[2].tool_results[0].text == projection.text
     assert raw[5].tool_results[0].text == body
 
 
@@ -301,6 +304,6 @@ def test_recent_window_counts_complete_parallel_batches_not_individual_results()
     ]
     raw = [*_batch(body), *parallel, Msg.user("new instructions"), *_batch("fresh" * 300)]
     projected = _project(raw)
-    assert "重复正文见" in projected.messages[2].tool_results[0].text
+    assert "重复正文已折叠" in projected.messages[2].tool_results[0].text
     assert projected.messages[4].tool_results[0].text == body
     assert projected.messages[5].tool_results[0].text == body
