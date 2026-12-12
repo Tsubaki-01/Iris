@@ -20,9 +20,9 @@
 ### `MemoryService` 核心接口（`iris.memory`）
 
 - 工厂：`build_memory_service_from_config(config, workspace_root, *, memory_service=None, overview_provider=None, overview_model=None, prompt_source=None, observability=None) -> MemoryService | None`、`resolve_memory_path(value, workspace_root) -> Path`。
-- 读写（同步与 `a*` 异步成对，除 `observe`）：`observe(input)`、`remember(input)`、`update(item_id, namespace, patch, *, reason, ...)`、`forget(item_id, namespace, *, reason, ...)`、`get_item(item_id, namespaces)`、`search(query, namespaces)`、`list_items(namespaces, *, limit=50, categories=None, kinds=None)`、`list_events(namespace, *, item_id=None, limit=100)`。
+- 读写（同步与 `a*` 异步成对，除 `observe`）：`observe(input)`、`remember(input)`、`update(item_id, namespace, patch, *, reason, ...)`、`forget(item_id, namespace, *, reason, ...)`、`get_item(item_id, namespaces)`、`search(query, namespaces)`、`list_items(namespaces, *, limit=50, categories=None, kinds=None)`。
 - 分类枚举：`MemoryCategory`（`user/feedback/reference/task/session`）、`MemoryItemKind`（`fact/preference/note/summary/task_state/correction`）、`MemoryItemStatus`（`active/deleted/superseded`）。
-- 维护与历史：`await flush()`、`await dream(retry_blocked=False)`、`await refresh_overview()`、`await maintain_cycle()`、`generation_state()`、`load_overviews()`、`list_episodes()`、`list_generation_results()`、`get_observation()`、`list_publications()`、`get_publication()`（`limit` 范围 1–100，由 `MemoryStore` 校验；SQLite 当前 schema 7）。
+- 维护与状态：`await flush()`、`await dream()`、`await refresh_overview()`、`await maintain_cycle()`、`generation_state()`、`load_overviews()`（`limit` 范围 1–100，由 `SQLiteMemoryStore` 校验；SQLite 当前 schema 8）。
 - 内置写工具（按需加入 `tools.builtin`）：`memory.remember`、`memory.update`、`memory.forget`；独立工具装配函数 `register_memory_tools(...)`。
 - 投影文件布局：`.iris/memory/namespaces/ns_<urlsafe_b64>/` 下含 `Memory.md`（首行 `<!-- iris-memory source_revision: N -->`，`<!-- iris-memory-knowledge-scope -->` 分隔核心事实与知识范围）及各分类 `.md` 文件。
 
@@ -45,10 +45,10 @@
 - 构造与绑定：`MaintenanceCoordinator(*, idle_seconds=300, min_pending_runs=10, observability=None, live_publisher=None)`、`MemoryMaintenanceBinding(service, database_path, namespace)`、`ProjectEvolutionBinding(workspace_root, service)`、`build_project_evolution_binding(...)`、`runner.bind_maintenance(coordinator, *, memory=None, evolution=None)`。
 - 控制方法：`await prepare()`、`snapshot() -> MaintenanceSnapshot`、`await request_memory_cycle(binding) -> MemoryCycleResult`、`await request_project_experience(binding) -> EvolutionResult`、`await request_revision(binding, request) -> EvolutionResult`、`await unbind_memory(binding)`、`await unbind_evolution(binding)`、`await aclose()`。
 
-### Evolution 领域类型与发布历史（`iris.evolution`）
+### Evolution 领域类型与材料库（`iris.evolution`）
 
 - 请求类型：`RevisionTarget(kind="prompt" | "config", name)`、`EvolutionSession(lifecycle_source_id, session_id)`、`RevisionRequest(description, targets, session=None)`、`EvolutionResult`。
-- 材料库与历史查询（`.iris/evolution/evolution.db`，SQLite schema 6）：`list_publications()`、`get_publication() -> PublicationHistoryEntry | None`（含 `summary`、`detail_status: available | expired`、`detail: PublicationRecord | None`、`evidence`、`proposed_issue_summary`）、`list_revision_requests()`、`get_revision_request()`。每个 workspace 保留最近 10 条已收尾非 `unconfirmed` 尝试的完整文档详情。
+- 材料库（`.iris/evolution/evolution.db`，SQLite schema 7）：保存来源捕获水位、消息块、待处理修订请求队列与最新维护步骤状态；经验 Skill 与受控修订均在校验通过后原子写出。
 
 ## 3. Goal SDK
 

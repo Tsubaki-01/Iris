@@ -63,4 +63,4 @@ flowchart TD
 
 - 工具内核：[tools/base.py](../../src/iris/tools/base.py)、[tools/registry.py](../../src/iris/tools/registry.py)、[tools/executor.py](../../src/iris/tools/executor.py)、[tools/discovery.py](../../src/iris/tools/discovery.py)
 - 委派与命令：[harness/_subagent.py](../../src/iris/harness/_subagent.py)、[command/service.py](../../src/iris/command/service.py)、[harness/_command_lifecycle.py](../../src/iris/harness/_command_lifecycle.py)
-- 扩展与协议：[hooks/models.py](../../src/iris/hooks/models.py)、[tools/_middleware_chain.py](../../src/iris/tools/_middleware_chain.py)、[providers/client.py](../../src/iris/providers/client.py)、[speech/client.py](../../src/iris/speech/client.py)
+- 扩展与协议：[hooks/models.py](../../src/iris/hooks/models.py)、[tools/middleware.py](../../src/iris/tools/middleware.py)、[providers/client.py](../../src/iris/providers/client.py)、[speech/factory.py](../../src/iris/speech/factory.py)

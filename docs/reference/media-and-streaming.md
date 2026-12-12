@@ -41,7 +41,7 @@
 | `cancel` | `reason` | `CancelAccepted(run)` |
 | `sync` / `snapshot` | `cursors` / `run_ids` | `SyncAccepted` / `SnapshotAccepted` |
 
-- 常见 `LiveEnvelope.kind`：`model.response.started/completed/failed/cancelled`、`model.block.delta`（可合并/丢弃普通 partial，消费 `snapshot`）、`run.started/terminal`、`interaction.suspended/resolved`、`submission.pending/delivered/failed`、`goal.changed`、`session.control.changed`、`subagent.linked`、`configuration.applied`、`source.adopted`、`context.preparation`、`maintenance.changed`。
+- 常见 `LiveEnvelope.kind`：`model.response.started/completed/failed/cancelled`、`model.block.delta`（可合并/丢弃普通 partial，消费 `snapshot`）、`run.started/terminal`、`interaction.suspended/resolved`、`submission.pending/delivered/failed`、`goal.changed`、`subagent.linked`、`maintenance.changed`。
 - 同步与缺口：`ReplayGap`（`replay.gap`）、`SubscriptionTerminal`（`subscription.terminal`）、`DurableSyncItem`（`sync.page`）。
 - 传输适配：`SSEAdapter(*, heartbeat_interval_s).stream(subscription)`（`Last-Event-ID` 用 `encode_live_cursor` / `decode_live_cursor`）；`WebSocketAdapter(*, gateway).serve(receive, send)`（首帧须为 `subscribe/sync/snapshot`）。断线仅关闭订阅，不取消 Run。
 
@@ -50,6 +50,6 @@
 - **Agent YAML `observability`**：`enabled=false`、`capture_content=false`、`max_content_chars=65536`。
 - **进程 `Config.observability`**：`traces_endpoint`（OTLP HTTP/protobuf）、`headers={}`、`service_name="iris"`、`timeout_seconds=5.0`（环境变量 `IRIS_OBSERVABILITY__*`）。
 - **SDK**：`Observability.from_config(capture_config, export_config, *, tracer_provider=None) -> Observability`、`await observability.aclose()`、`iris.observability.provider.observe_provider(provider, observability)`。
-- 自建 SDK 随 Runner 关闭，借用 `tracer_provider` 由宿主负责关闭；模型 span 关联 `iris.context.preparation_id`、`iris.configuration.snapshot_id` 与 `iris.model_stream.id`。
+- 自建 SDK 随 Runner 关闭，借用 `tracer_provider` 由宿主负责关闭；模型 span 关联 `iris.model_stream.id`。
 
 源码入口：[message/message.py](../../src/iris/message/message.py)、[providers/protocols.py](../../src/iris/providers/protocols.py)、[speech/factory.py](../../src/iris/speech/factory.py)、[streaming/gateway.py](../../src/iris/streaming/gateway.py)、[observability/service.py](../../src/iris/observability/service.py)。

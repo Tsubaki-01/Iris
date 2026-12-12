@@ -62,7 +62,7 @@ AgentRunner.from_config(config: AgentConfig, *, config_path: Path | None = None,
 | `runner.get_session(session_id)` / `get_session_lane(session_id)` | 读取会话快照 / 当前占用会话的非终态 Run |
 | `runner.list_sessions(after=None, limit=50)` / `list_runs(session_id, ...)` / `list_child_runs(parent_run_id, ...)` | 键集分页导航（`limit` 由 Store 唯一校验） |
 | `runner.read_session_messages(session_id, start=0, limit=50)` / `list_tool_calls(run_id)` / `list_events(run_id, after_sequence=0, *, limit=None)` | 读取消息页、工具调用记录、持久运行事件 |
-| `runner.get_run_lineage(run_id)` / `describe_configuration()` / `await get_todo(session_id)` | 读取父子谱系 / 冻结配置快照 / 会话 Todo |
+| `runner.get_run_lineage(run_id)` / `await get_todo(session_id)` | 读取父子谱系 / 会话 Todo |
 
 ### 状态枚举与结果结构
 
@@ -104,7 +104,6 @@ SessionManager(
 | `await resume(*, interaction_id, response) -> RunResult` / `await admit_resume(...) -> ResumeReceipt` | 继续当前 waiting Run（等待终态或仅等待接纳） |
 | `await interrupt(*, reason=None) -> RunSnapshot \| None` | 取消当前 Run，使未投递 steer 失败，保留 follow-up |
 | `await restore(run_id, expected_activation_id=None) -> RestoreReceipt` | 显式接管当前会话已有 Run（`already_managed/attached_waiting/recovery_started/settled`） |
-| `snapshot() -> SessionControlSnapshot` | 无锁同步返回不可变控制投影（含 `driver_state`、`pending`、`allowed_commands`） |
 | `events() -> AsyncIterator[SessionEvent]` | `mixed` 模式单一消费者（`RunEvent \| SubmissionEvent \| GoalChanged`）；`broker_only` 模式禁用 |
 | `await close(*, cancel_run=False, reason=None) -> None` | 默认 detach；`cancel_run=True` 停止准入并取消等待托管任务收尾 |
 
@@ -125,12 +124,12 @@ SessionManager(
 
 ## 7. 轨迹导出与离线归档
 
-- `iris.harness.collect_trajectory(runner, session_id)`：收集根会话及全部子 Run 的消息、结果、工具调用、事件、用量与配置快照（`schema_version=1`）。
+- `iris.harness.collect_trajectory(runner, session_id)`：收集根会话及全部子 Run 的消息、结果、工具调用、事件与用量（`schema_version=1`）。
 - `iris.harness.write_trajectory(document, output_dir)`：复制被引用的图片与 artifact 到 `assets/` 并写出 `trace.json`，`export.status` 标示 `complete` / `partial` / `failed`。
 
 ## 8. 扩展实现者协议（`LifecycleStore` 与 `AgentRuntime`）
 
-- **`LifecycleStore`**（[lifecycle/store.py](../../src/iris/lifecycle/store.py)）：同步持久化协议，覆盖 Run/Session/Activation/Checkpoint/ToolCall/Interaction/Event/Subagent/Fork 与 CAS 写命令；内置 `InMemoryLifecycleStore` 与 `SQLiteStore`（当前 schema 12，拒绝旧 schema 不自动迁移），复用共享契约测试 [test_lifecycle_store_contract.py](../../tests/store/test_lifecycle_store_contract.py)。启用 Goal 时须同时满足 `GoalStore`。
+- **`LifecycleStore`**（[lifecycle/store.py](../../src/iris/lifecycle/store.py)）：同步持久化协议，覆盖 Run/Session/Activation/Checkpoint/ToolCall/Interaction/Event/Subagent/Fork 与 CAS 写命令；内置 `SQLiteStore` 与复用内存 SQLite 连接的 `InMemoryLifecycleStore`（共享同一底层实现，当前 schema 13，拒绝旧 schema 不自动迁移），复用共享契约测试 [test_lifecycle_store_contract.py](../../tests/store/test_lifecycle_store_contract.py)。启用 Goal 时须同时满足 `GoalStore`。
 - **`AgentRuntime`**（[runtime/runtime.py](../../src/iris/runtime/runtime.py)）：低层单次 Activation 执行引擎，通过 `RuntimeCommitPort` 提交精确事实，由 `RuntimeFactory` 独立装配。
 
 ## 9. 关键领域异常

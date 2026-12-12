@@ -89,8 +89,6 @@ flowchart TD
     H -->|否| Stop
 ```
 
-每一步的真实选材、各阶段计量与决策还会通过 `ContextPreparation` 实时事实交给宿主观察层（`context.preparation` 摘要事件），用于诊断预算消耗，不进入 checkpoint 也不额外触发估算。
-
 ## 6. Tool Discovery：按需披露工具定义
 
 工具目录庞大时，启用 `context_policy.deferred_tools: true` 后仅先披露 eager 工具与 `tool_search`：

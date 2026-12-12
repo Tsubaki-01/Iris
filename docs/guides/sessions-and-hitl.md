@@ -39,7 +39,6 @@ await runner.aclose()
 ```
 
 - **持久会话**：在 `agent.yaml` 中配置 `session: { backend: sqlite, path: .iris/session.db }`（路径相对 YAML）。
-- **只读控制快照**：Web/桌面 UI 在进程内刷新时，调用 `manager.snapshot()` 获取待投递队列与 `allowed_commands`；请以 `allowed_commands` 包含 `resume` 为准开放恢复按钮。
 - **跨进程接管**：新进程的 `SessionManager` 不会自动接管数据库里的旧 Run，调用 `await manager.restore(run_id, expected_activation_id=...)` 显式接管。
 
 ## 2. 处理人工确认与提问（HITL）
