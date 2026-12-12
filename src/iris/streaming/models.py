@@ -1,371 +1,233 @@
-"""Live plane 的 wire-neutral public models。
+"""实时订阅、持久同步与命令回执的传输模型。"""
 
-本模块只定义 raw/public 边界；broker 内部排序状态与 transport framing 不在这里。
+from typing import Annotated, Literal, Self
 
-Example:
-    cursor = LiveCursor(
-        stream_epoch="epoch-1",
-        scope="run",
-        scope_id="run-1",
-        after_live_sequence=0,
-    )
-"""
+import pydantic as p
 
-# region imports
-
-from __future__ import annotations
-
-from typing import Annotated, Literal
-
-from pydantic import (
-    AfterValidator,
-    BaseModel,
-    ConfigDict,
-    Field,
-    JsonValue,
-    StringConstraints,
-    field_validator,
-    model_validator,
-)
-
+from .. import lifecycle as lc
 from ..harness.session_manager import ResumeReceipt, SubmissionMode, SubmitReceipt
 from ..hitl import HumanInteractionResponse
-from ..lifecycle import (
-    AgentRunOptions,
-    RunEvent,
-    RunResult,
-    RunSnapshot,
-    RunToolCallRecord,
-    validate_json_safe,
-)
 from ..lifecycle.history import RunLineage
 
-# endregion
-
 type LiveScope = Literal["run", "session", "session_tree", "resource"]
-type ReplayGapReason = Literal[
-    "epoch_changed",
-    "cursor_expired",
-    "unknown_cursor",
-    "slow_consumer",
-]
+type ReplayGapReason = Literal["epoch_changed", "cursor_expired", "unknown_cursor", "slow_consumer"]
 type SubscriptionTerminalReason = Literal["slow_consumer", "broker_closed"]
 type GatewayCommandKind = Literal["subscribe", "submit", "resume", "cancel", "sync", "snapshot"]
 
-_NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-_StableCode = Annotated[
-    str,
-    StringConstraints(strip_whitespace=True, pattern=r"^[A-Z][A-Z0-9_]*$"),
-]
+_Text = Annotated[str, p.StringConstraints(strip_whitespace=True, min_length=1)]
+_Code = Annotated[str, p.StringConstraints(strip_whitespace=True, pattern=r"^[A-Z][A-Z0-9_]*$")]
 
+class _Wire(p.BaseModel):
+    """不可变的公开消息，仅接受协议声明的字段。"""
+    model_config = p.ConfigDict(frozen=True, extra="forbid", use_enum_values=False)
 
-class _FrozenWireModel(BaseModel):
-    """Live wire models 共用的 immutable/strict-extra 配置。"""
-
-    model_config = ConfigDict(frozen=True, extra="forbid", use_enum_values=False)
-
-
-class LiveCursor(_FrozenWireModel):
-    """一个 epoch 内特定 scope 的 live replay cursor。"""
-
-    stream_epoch: _NonEmptyString
+class LiveCursor(_Wire):
+    """同一范围和代号内的实时回放位置。"""
+    stream_epoch: _Text
     scope: LiveScope
-    scope_id: _NonEmptyString
-    after_live_sequence: int = Field(ge=0, strict=True)
+    scope_id: _Text
+    after_live_sequence: int = p.Field(ge=0, strict=True)
 
+class DurableRunCursor(_Wire):
+    """指定运行的持久事件读取位置。"""
+    run_id: _Text
+    after_sequence: int = p.Field(ge=0, strict=True)
 
-class DurableRunCursor(_FrozenWireModel):
-    """按 run durable sequence 读取的 cursor。"""
-
-    run_id: _NonEmptyString
-    after_sequence: int = Field(ge=0, strict=True)
-
-
-class LiveEnvelope(_FrozenWireModel):
-    """Broker 分配 live sequence 后的 remote-safe event。"""
-
-    stream_epoch: _NonEmptyString
-    scope: LiveScope
-    scope_id: _NonEmptyString
-    live_sequence: int = Field(ge=1, strict=True)
-    kind: _NonEmptyString
-    run_id: _NonEmptyString | None = None
-    session_id: _NonEmptyString | None = None
-    activation_id: _NonEmptyString | None = None
-    durable_sequence: int | None = Field(default=None, ge=1, strict=True)
-    payload: dict[str, JsonValue] = Field(default_factory=dict)
-    lineage: RunLineage | None = None
-
-    @field_validator("payload")
-    @classmethod
-    def _validate_payload(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """拒绝 NaN 等非严格 JSON 值。"""
-        validate_json_safe(value, field_name="payload")
-        return value
-
-
-class ReplayGap(_FrozenWireModel):
-    """说明 live replay 或 delivery 出现需要 durable sync 的缺口。"""
-
-    kind: Literal["replay.gap"] = "replay.gap"
-    reason: ReplayGapReason
-    requested_cursor: LiveCursor | None = None
-    current_epoch: _NonEmptyString
-
-
-class SubscriptionTerminal(_FrozenWireModel):
-    """结束单个 live subscription 的安全 control item。"""
-
-    kind: Literal["subscription.terminal"] = "subscription.terminal"
-    reason: SubscriptionTerminalReason
-    message: _NonEmptyString
-
-
-type LiveStreamItem = LiveEnvelope | ReplayGap | SubscriptionTerminal
-
-
-def _validate_scope(cursor: LiveCursor | None, scope: LiveScope, scope_id: str, owner: str) -> None:
-    """校验订阅游标与本次请求的范围一致。"""
-    if cursor is not None and (cursor.scope != scope or cursor.scope_id != scope_id):
-        raise ValueError(f"cursor 必须与 {owner} scope 和 scope_id 一致")
-
-
-class LiveSubscriptionRequest(_FrozenWireModel):
-    """创建 run/session live subscription 的边界请求。"""
-
-    scope: LiveScope
-    scope_id: _NonEmptyString
-    cursor: LiveCursor | None = None
-
-    @model_validator(mode="after")
-    def _validate_cursor_scope(self) -> LiveSubscriptionRequest:
-        _validate_scope(self.cursor, self.scope, self.scope_id, "subscription")
-        return self
-
-
-def _require_unique_durable_cursors(
-    cursors: tuple[DurableRunCursor, ...],
-) -> tuple[DurableRunCursor, ...]:
-    """拒绝同一 command 中重复的 run cursor。"""
-    run_ids = [cursor.run_id for cursor in cursors]
-    if len(run_ids) != len(set(run_ids)):
+def _unique(cursors: tuple[DurableRunCursor, ...]) -> tuple[DurableRunCursor, ...]:
+    if len({cursor.run_id for cursor in cursors}) != len(cursors):
         raise ValueError("durable cursors 包含 duplicate run_id")
     return cursors
 
+_Cursors = Annotated[tuple[DurableRunCursor, ...], p.AfterValidator(_unique)]
 
-_DurableCursors = Annotated[
-    tuple[DurableRunCursor, ...], AfterValidator(_require_unique_durable_cursors)
-]
-
-
-class SubscribeCommand(_FrozenWireModel):
-    """创建 live subscription 并可附带 durable sync cursors。"""
-
-    kind: Literal["subscribe"] = "subscribe"
-    request_id: _NonEmptyString
+class LiveEnvelope(_Wire):
+    """已分配序号、可远端交付的事件。"""
+    stream_epoch: _Text
     scope: LiveScope
-    scope_id: _NonEmptyString
-    cursor: LiveCursor | None = None
-    durable_cursors: _DurableCursors = ()
+    scope_id: _Text
+    live_sequence: int = p.Field(ge=1, strict=True)
+    kind: _Text
+    run_id: _Text | None = None
+    session_id: _Text | None = None
+    activation_id: _Text | None = None
+    durable_sequence: int | None = p.Field(default=None, ge=1, strict=True)
+    payload: dict[str, p.JsonValue] = p.Field(default_factory=dict)
+    lineage: RunLineage | None = None
 
-    @model_validator(mode="after")
-    def _validate_cursor_scope(self) -> SubscribeCommand:
-        _validate_scope(self.cursor, self.scope, self.scope_id, "subscribe")
+    @p.field_validator("payload")
+    @classmethod
+    def _validate_payload(cls, value: dict[str, p.JsonValue]) -> dict[str, p.JsonValue]:
+        lc.validate_json_safe(value, field_name="payload")
+        return value
+
+class ReplayGap(_Wire):
+    """回放或实时投递出现缺口，需从持久记录同步。"""
+    kind: Literal["replay.gap"] = "replay.gap"
+    reason: ReplayGapReason
+    requested_cursor: LiveCursor | None = None
+    current_epoch: _Text
+
+class SubscriptionTerminal(_Wire):
+    """结束单个订阅的控制消息。"""
+    kind: Literal["subscription.terminal"] = "subscription.terminal"
+    reason: SubscriptionTerminalReason
+    message: _Text
+
+type LiveStreamItem = LiveEnvelope | ReplayGap | SubscriptionTerminal
+
+def _check_scope(c: LiveCursor | None, scope: LiveScope, scope_id: str, owner: str) -> None:
+    if c is not None and (c.scope, c.scope_id) != (scope, scope_id):
+        raise ValueError(f"cursor 必须与 {owner} scope 和 scope_id 一致")
+
+class LiveSubscriptionRequest(_Wire):
+    """携带可选回放位置的订阅范围。"""
+    scope: LiveScope
+    scope_id: _Text
+    cursor: LiveCursor | None = None
+
+    @p.model_validator(mode="after")
+    def _validate_cursor_scope(self) -> Self:
+        _check_scope(self.cursor, self.scope, self.scope_id, "subscription")
         return self
 
+class SubscribeCommand(_Wire):
+    """订阅实时事件，可附带持久同步游标。"""
+    kind: Literal["subscribe"] = "subscribe"
+    request_id: _Text
+    scope: LiveScope
+    scope_id: _Text
+    cursor: LiveCursor | None = None
+    durable_cursors: _Cursors = ()
 
-class SubmitCommand(_FrozenWireModel):
+    @p.model_validator(mode="after")
+    def _validate_cursor_scope(self) -> Self:
+        _check_scope(self.cursor, self.scope, self.scope_id, "subscribe")
+        return self
+
+class SubmitCommand(_Wire):
     """向 bound session manager 提交普通输入。"""
-
     kind: Literal["submit"] = "submit"
-    request_id: _NonEmptyString
-    input: _NonEmptyString
+    request_id: _Text
+    input: _Text
     mode: SubmissionMode | None = None
-    options: AgentRunOptions | None = None
+    options: lc.AgentRunOptions | None = None
 
-
-class ResumeCommand(_FrozenWireModel):
+class ResumeCommand(_Wire):
     """提交 typed HITL response。"""
-
     kind: Literal["resume"] = "resume"
-    request_id: _NonEmptyString
-    interaction_id: _NonEmptyString
+    request_id: _Text
+    interaction_id: _Text
     response: HumanInteractionResponse
 
-
-class CancelCommand(_FrozenWireModel):
+class CancelCommand(_Wire):
     """请求中断 bound session 的当前 run。"""
-
     kind: Literal["cancel"] = "cancel"
-    request_id: _NonEmptyString
-    reason: _NonEmptyString | None = None
+    request_id: _Text
+    reason: _Text | None = None
 
-
-class SyncCommand(_FrozenWireModel):
+class SyncCommand(_Wire):
     """按 caller 已知 run cursors 请求有限事件页。"""
-
     kind: Literal["sync"] = "sync"
-    request_id: _NonEmptyString
-    cursors: _DurableCursors = ()
+    request_id: _Text
+    cursors: _Cursors = ()
 
-
-class SnapshotCommand(_FrozenWireModel):
+class SnapshotCommand(_Wire):
     """显式读取 caller 已知 run 的完整状态。"""
-
     kind: Literal["snapshot"] = "snapshot"
-    request_id: _NonEmptyString
-    run_ids: tuple[_NonEmptyString, ...] = ()
-
+    request_id: _Text
+    run_ids: tuple[_Text, ...] = ()
 
 GatewayCommand = Annotated[
     SubmitCommand | ResumeCommand | CancelCommand | SyncCommand | SnapshotCommand,
-    Field(discriminator="kind"),
+    p.Field(discriminator="kind"),
 ]
 
-
-class DurableRunPage(_FrozenWireModel):
+class DurableRunPage(_Wire):
     """一个 caller 已知 run 的有限事件页，不附带状态快照。"""
-
-    run_id: _NonEmptyString
-    events: tuple[RunEvent, ...] = ()
+    run_id: _Text
+    events: tuple[lc.RunEvent, ...] = ()
     next_cursor: DurableRunCursor | None = None
 
-
-class DurableSync(_FrozenWireModel):
+class DurableSync(_Wire):
     """Bound session 的 ordered durable run pages。"""
-
-    session_id: _NonEmptyString
+    session_id: _Text
     runs: tuple[DurableRunPage, ...] = ()
 
-
-class DurableSyncItem(_FrozenWireModel):
+class DurableSyncItem(_Wire):
     """Subscription initial path 的 out-of-band durable 事件页。"""
-
     kind: Literal["sync.page"] = "sync.page"
     sync: DurableSync
 
-
 type GatewayStreamItem = LiveStreamItem | DurableSyncItem
 
-
-class DurableRunSnapshot(_FrozenWireModel):
+class DurableRunSnapshot(_Wire):
     """一个 run 按需读取的状态、结果与完整工具记录。"""
+    run: lc.RunSnapshot
+    result: lc.RunResult | None = None
+    tool_calls: tuple[lc.RunToolCallRecord, ...] = ()
 
-    run: RunSnapshot
-    result: RunResult | None = None
-    tool_calls: tuple[RunToolCallRecord, ...] = ()
-
-
-class DurableSnapshot(_FrozenWireModel):
+class DurableSnapshot(_Wire):
     """Bound session 中 caller 指定 run 的有序状态快照。"""
-
-    session_id: _NonEmptyString
+    session_id: _Text
     runs: tuple[DurableRunSnapshot, ...] = ()
 
-
-class SubmitAccepted(_FrozenWireModel):
+class SubmitAccepted(_Wire):
     """Submit command admission receipt。"""
-
     event: Literal["command.submit.accepted"] = "command.submit.accepted"
-    request_id: _NonEmptyString
+    request_id: _Text
     receipt: SubmitReceipt
 
-
-class ResumeAccepted(_FrozenWireModel):
+class ResumeAccepted(_Wire):
     """Resume command admission receipt；运行结果由 durable observation 获取。"""
-
     event: Literal["command.resume.accepted"] = "command.resume.accepted"
-    request_id: _NonEmptyString
+    request_id: _Text
     receipt: ResumeReceipt
 
-
-class CancelAccepted(_FrozenWireModel):
+class CancelAccepted(_Wire):
     """Cancel 回执；仅暂停 Goal 意图、没有当前 Run 时 run 为 None。"""
-
     event: Literal["command.cancel.accepted"] = "command.cancel.accepted"
-    request_id: _NonEmptyString
-    run: RunSnapshot | None
+    request_id: _Text
+    run: lc.RunSnapshot | None
 
-
-class SyncAccepted(_FrozenWireModel):
+class SyncAccepted(_Wire):
     """Sync command receipt。"""
-
     event: Literal["command.sync.accepted"] = "command.sync.accepted"
-    request_id: _NonEmptyString
+    request_id: _Text
     sync: DurableSync
 
-
-class SnapshotAccepted(_FrozenWireModel):
+class SnapshotAccepted(_Wire):
     """Snapshot command 的按需状态快照回执。"""
-
     event: Literal["command.snapshot.accepted"] = "command.snapshot.accepted"
-    request_id: _NonEmptyString
+    request_id: _Text
     snapshot: DurableSnapshot
 
-
-class SubscribeAccepted(_FrozenWireModel):
+class SubscribeAccepted(_Wire):
     """Subscribe command receipt。"""
-
     event: Literal["command.subscribe.accepted"] = "command.subscribe.accepted"
-    request_id: _NonEmptyString
-    stream_epoch: _NonEmptyString
+    request_id: _Text
+    stream_epoch: _Text
     scope: LiveScope
-    scope_id: _NonEmptyString
+    scope_id: _Text
 
-
-class CommandRejected(_FrozenWireModel):
+class CommandRejected(_Wire):
     """不暴露 traceback/context 的安全 command rejection。"""
-
     event: Literal["command.rejected"] = "command.rejected"
-    request_id: _NonEmptyString | None = None
+    request_id: _Text | None = None
     command_kind: GatewayCommandKind | None = None
-    code: _StableCode
-    message: _NonEmptyString
-
+    code: _Code
+    message: _Text
 
 CommandReceipt = Annotated[
-    SubmitAccepted
-    | ResumeAccepted
-    | CancelAccepted
-    | SyncAccepted
-    | SnapshotAccepted
-    | SubscribeAccepted
-    | CommandRejected,
-    Field(discriminator="event"),
+    SubmitAccepted | ResumeAccepted | CancelAccepted | SyncAccepted | SnapshotAccepted
+    | SubscribeAccepted | CommandRejected, p.Field(discriminator="event"),
 ]
 
-
 __all__ = [
-    "CancelAccepted",
-    "CancelCommand",
-    "CommandReceipt",
-    "CommandRejected",
-    "DurableRunCursor",
-    "DurableRunPage",
-    "DurableRunSnapshot",
-    "DurableSnapshot",
-    "DurableSync",
-    "DurableSyncItem",
-    "GatewayCommand",
-    "GatewayCommandKind",
-    "GatewayStreamItem",
-    "LiveCursor",
-    "LiveEnvelope",
-    "LiveScope",
-    "LiveStreamItem",
-    "LiveSubscriptionRequest",
-    "ReplayGap",
-    "ReplayGapReason",
-    "ResumeAccepted",
-    "ResumeCommand",
-    "SnapshotAccepted",
-    "SnapshotCommand",
-    "SubmitAccepted",
-    "SubmitCommand",
-    "SubscribeAccepted",
-    "SubscribeCommand",
-    "SubscriptionTerminal",
-    "SubscriptionTerminalReason",
-    "SyncAccepted",
-    "SyncCommand",
+    "CancelAccepted", "CancelCommand", "CommandReceipt", "CommandRejected", "DurableRunCursor",
+    "DurableRunPage", "DurableRunSnapshot", "DurableSnapshot", "DurableSync", "DurableSyncItem",
+    "GatewayCommand", "GatewayCommandKind", "GatewayStreamItem", "LiveCursor", "LiveEnvelope",
+    "LiveScope", "LiveStreamItem", "LiveSubscriptionRequest", "ReplayGap", "ReplayGapReason",
+    "ResumeAccepted", "ResumeCommand", "SnapshotAccepted", "SnapshotCommand", "SubmitAccepted",
+    "SubmitCommand", "SubscribeAccepted", "SubscribeCommand", "SubscriptionTerminal",
+    "SubscriptionTerminalReason", "SyncAccepted", "SyncCommand",
 ]

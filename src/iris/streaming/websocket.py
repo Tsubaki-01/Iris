@@ -1,287 +1,120 @@
-"""Framework-neutral WebSocket command parser 与 single-writer state machine。
-
-Host 负责 socket upgrade 与 authentication；本模块只消费两个 callback。
-
-Example:
-    await WebSocketAdapter(gateway=gateway).serve(receive, send)
-"""
-
-# region imports
-
-from __future__ import annotations
+"""单连接 WebSocket 命令接收与串行发送。"""
 
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from typing import Annotated, Literal, cast
+from typing import Annotated
 
 from pydantic import Field, TypeAdapter, ValidationError
 
 from ..exceptions import IrisError
+from . import models as m
 from .gateway import GatewaySubscription, StreamingGateway
-from .models import (
-    CancelCommand,
-    CommandReceipt,
-    CommandRejected,
-    GatewayStreamItem,
-    ResumeCommand,
-    SnapshotCommand,
-    SubmitCommand,
-    SubscribeAccepted,
-    SubscribeCommand,
-    SyncCommand,
-)
-
-# endregion
 
 logger = logging.getLogger(__name__)
+type _Incoming = Annotated[m.SubscribeCommand | m.GatewayCommand, Field(discriminator="kind")]
+_COMMAND = TypeAdapter(_Incoming)
 
-type _IncomingCommand = Annotated[
-    SubscribeCommand
-    | SubmitCommand
-    | ResumeCommand
-    | CancelCommand
-    | SyncCommand
-    | SnapshotCommand,
-    Field(discriminator="kind"),
-]
-type _ConnectionPhase = Literal["initial", "awaiting_subscription", "subscribed"]
+class _Connection:
+    """每个连接只持有一个订阅和一个待确认命令。"""
 
-_COMMAND_ADAPTER = TypeAdapter(_IncomingCommand)
+    def __init__(self, gateway: StreamingGateway) -> None:
+        self.gateway, self.initial = gateway, True
+        self.subscription: GatewaySubscription | None = None
+        self.receipts: asyncio.Queue[m.CommandReceipt] = asyncio.Queue(maxsize=1)
 
+    async def receive_loop(self, receive: Callable[[], Awaitable[str | bytes | None]]) -> None:
+        """允许预读下一帧，直到前一回执发完才执行下一命令。"""
+        while (frame := await receive()) is not None:
+            await self.receipts.join()
+            try:
+                command = _COMMAND.validate_json(frame)
+            except ValidationError:
+                receipt = m.CommandRejected(code="INVALID_COMMAND",
+                                            message="命令 JSON 或 schema 无效")
+            else:
+                receipt = await self._route(command)
+            self.receipts.put_nowait(receipt)
 
-@dataclass(slots=True)
-class _ConnectionState:
-    """单次 serve 调用的 task-shared 状态。"""
+    async def _route(self, command: _Incoming) -> m.CommandReceipt:
+        def reject(code: str, message: str) -> m.CommandRejected:
+            return m.CommandRejected(request_id=command.request_id, command_kind=command.kind,
+                                     code=code, message=message)
 
-    phase: _ConnectionPhase = "initial"
-    subscription: GatewaySubscription | None = None
-    subscription_ready: asyncio.Event = field(default_factory=asyncio.Event)
-    receipt_capacity: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
+        if isinstance(command, m.SubscribeCommand):
+            if self.subscription is not None:
+                return reject("ALREADY_SUBSCRIBED", "连接已建立 live subscription")
+            try:
+                sub = self.gateway.subscribe(command)
+            except IrisError as exc:
+                return reject(exc.runtime_code, exc.message)
+            except Exception as exc:
+                self.log_failure("websocket subscribe 失败", exc, command.request_id)
+                return reject("INTERNAL_ERROR", "订阅处理失败")
+            self.subscription = sub
+            return m.SubscribeAccepted(request_id=command.request_id, stream_epoch=sub.stream_epoch,
+                                       scope=sub.scope, scope_id=sub.scope_id)
+        if self.subscription is None and command.kind not in ("sync", "snapshot"):
+            if self.initial:
+                return reject("FIRST_COMMAND_REQUIRED",
+                              "首个有效命令必须是 subscribe、sync 或 snapshot")
+            return reject("SUBSCRIPTION_REQUIRED", "执行该命令前必须先 subscribe")
+        self.initial = False
+        return await self.gateway.handle(command)
 
+    async def send_loop(self, send: Callable[[str], Awaitable[None]]) -> None:
+        """回执优先，订阅成功回执发出后才启动唯一的实时读取。"""
+        async with asyncio.TaskGroup() as tasks:
+            receipt = tasks.create_task(self.receipts.get())
+            live: asyncio.Task[m.GatewayStreamItem | None] | None = None
+            while True:
+                pending = (receipt,) if live is None else (receipt, live)
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if receipt.done():
+                    ack = receipt.result()
+                    await send(ack.model_dump_json())
+                    self.receipts.task_done()
+                    receipt = tasks.create_task(self.receipts.get())
+                    if not isinstance(ack, m.SubscribeAccepted):
+                        continue
+                elif live is not None:
+                    if (item := live.result()) is None:
+                        live = None
+                        continue
+                    await send(item.model_dump_json())
+                live = tasks.create_task(anext(self.subscription, None))
 
-def _parse_frame(frame: str | bytes) -> _IncomingCommand:
-    """在 raw socket boundary 解码 UTF-8 JSON 并校验 typed command。"""
-    value = frame.decode("utf-8") if isinstance(frame, bytes) else frame
-    return _COMMAND_ADAPTER.validate_json(value)
-
-
-def _invalid_command() -> CommandRejected:
-    """返回不含 raw frame 或 validation details 的固定拒绝。"""
-    return CommandRejected(
-        code="INVALID_COMMAND",
-        message="命令 JSON 或 schema 无效",
-    )
-
+    def log_failure(self, message: str, exc: BaseException, request_id: str | None = None) -> None:
+        """仅记录连接标识和异常类型。"""
+        logger.warning(message, extra={
+            "request_id": request_id, "session_id": self.gateway.session_id,
+            "adapter": "WebSocketAdapter", "exception_type": type(exc).__qualname__,
+        })
 
 class WebSocketAdapter:
-    """为一个 exact-session gateway 提供单 writer socket orchestration。"""
+    """由宿主提供已授权的会话与读写回调。"""
 
     def __init__(self, *, gateway: StreamingGateway) -> None:
-        """绑定 host 已完成授权的 gateway。"""
         self._gateway = gateway
 
     async def serve(
-        self,
-        receive: Callable[[], Awaitable[str | bytes | None]],
+        self, receive: Callable[[], Awaitable[str | bytes | None]],
         send: Callable[[str], Awaitable[None]],
     ) -> None:
-        """运行一个连接，disconnect 时只关闭 observation。
-
-        Args:
-            receive (Callable): 返回下一条 text/bytes frame；None 表示断线。
-            send (Callable): 唯一 sender task 使用的 text-frame callback。
-        """
-        receipts: asyncio.Queue[CommandReceipt] = asyncio.Queue(maxsize=1)
-        state = _ConnectionState()
-        receiver = asyncio.create_task(self._receive_loop(receive, receipts, state))
-        sender = asyncio.create_task(self._send_loop(send, receipts, state))
-        tasks = (receiver, sender)
+        """任一端断开时排空连接任务，只关闭观察订阅。"""
+        connection = _Connection(self._gateway)
+        reader = asyncio.create_task(connection.receive_loop(receive))
+        writer = asyncio.create_task(connection.send_loop(send))
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                try:
-                    task.result()
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    logger.warning(
-                        "websocket adapter child 失败",
-                        extra={
-                            "session_id": self._gateway.session_id,
-                            "adapter": type(self).__qualname__,
-                            "exception_type": type(exc).__qualname__,
-                        },
-                    )
+                if not task.cancelled() and (exc := task.exception()) is not None:
+                    connection.log_failure("websocket adapter child 失败", exc)
         finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if state.subscription is not None:
-                await state.subscription.aclose()
-
-    async def _receive_loop(
-        self,
-        receive: Callable[[], Awaitable[str | bytes | None]],
-        receipts: asyncio.Queue[CommandReceipt],
-        state: _ConnectionState,
-    ) -> None:
-        """顺序解析 command，只向 receipt queue 写入 typed 结果。"""
-        try:
-            while True:
-                frame = await receive()
-                if frame is None:
-                    return
-                # 在命令改变 manager 状态前预留确认容量，直到唯一 writer 完成发送。
-                await state.receipt_capacity.acquire()
-                try:
-                    command = _parse_frame(frame)
-                except (UnicodeDecodeError, ValidationError):
-                    receipt = _invalid_command()
-                else:
-                    receipt = await self._route_command(command, state)
-                receipts.put_nowait(receipt)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "websocket receive callback 失败",
-                extra={
-                    "session_id": self._gateway.session_id,
-                    "adapter": type(self).__qualname__,
-                    "exception_type": type(exc).__qualname__,
-                },
-            )
-
-    async def _route_command(
-        self,
-        command: _IncomingCommand,
-        state: _ConnectionState,
-    ) -> CommandReceipt:
-        """按 connection phase 路由一个已校验 command。"""
-        if isinstance(command, SubscribeCommand):
-            if state.phase == "subscribed":
-                return CommandRejected(
-                    request_id=command.request_id,
-                    command_kind="subscribe",
-                    code="ALREADY_SUBSCRIBED",
-                    message="连接已建立 live subscription",
-                )
-            return self._accept_subscription(command, state)
-
-        if state.phase == "initial":
-            if isinstance(command, (SyncCommand, SnapshotCommand)):
-                state.phase = "awaiting_subscription"
-                return await self._gateway.handle(command)
-            return CommandRejected(
-                request_id=command.request_id,
-                command_kind=command.kind,
-                code="FIRST_COMMAND_REQUIRED",
-                message="首个有效命令必须是 subscribe、sync 或 snapshot",
-            )
-        if state.phase == "awaiting_subscription":
-            if isinstance(command, (SyncCommand, SnapshotCommand)):
-                return await self._gateway.handle(command)
-            return CommandRejected(
-                request_id=command.request_id,
-                command_kind=command.kind,
-                code="SUBSCRIPTION_REQUIRED",
-                message="执行该命令前必须先 subscribe",
-            )
-        return await self._gateway.handle(command)
-
-    def _accept_subscription(
-        self,
-        command: SubscribeCommand,
-        state: _ConnectionState,
-    ) -> CommandReceipt:
-        """创建唯一 gateway subscription 并返回安全 receipt。"""
-        try:
-            subscription = self._gateway.subscribe(command)
-        except IrisError as exc:
-            return CommandRejected(
-                request_id=command.request_id,
-                command_kind="subscribe",
-                code=exc.runtime_code,
-                message=exc.message,
-            )
-        except Exception as exc:
-            logger.warning(
-                "websocket subscribe 失败",
-                extra={
-                    "request_id": command.request_id,
-                    "session_id": self._gateway.session_id,
-                    "adapter": type(self).__qualname__,
-                    "exception_type": type(exc).__qualname__,
-                },
-            )
-            return CommandRejected(
-                request_id=command.request_id,
-                command_kind="subscribe",
-                code="INTERNAL_ERROR",
-                message="订阅处理失败",
-            )
-        state.subscription = subscription
-        state.phase = "subscribed"
-        state.subscription_ready.set()
-        return SubscribeAccepted(
-            request_id=command.request_id,
-            stream_epoch=subscription.stream_epoch,
-            scope=subscription.scope,
-            scope_id=subscription.scope_id,
-        )
-
-    async def _send_loop(
-        self,
-        send: Callable[[str], Awaitable[None]],
-        receipts: asyncio.Queue[CommandReceipt],
-        state: _ConnectionState,
-    ) -> None:
-        """作为连接唯一 writer，合并 receipt 与 live item。"""
-        receipt_task = asyncio.create_task(receipts.get())
-        ready_task: asyncio.Task[bool] | None = asyncio.create_task(state.subscription_ready.wait())
-        stream_task: asyncio.Task[GatewayStreamItem] | None = None
-        try:
-            while True:
-                pending = {
-                    task for task in (receipt_task, ready_task, stream_task) if task is not None
-                }
-                completed, _ = await asyncio.wait(
-                    pending,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if receipt_task in completed:
-                    receipt = receipt_task.result()
-                    await send(receipt.model_dump_json())
-                    receipts.task_done()
-                    state.receipt_capacity.release()
-                    receipt_task = asyncio.create_task(receipts.get())
-                    continue
-                if ready_task is not None and ready_task in completed:
-                    ready_task = None
-                    # Ready 仅在唯一订阅已绑定后设置，该对象直到 serve 收尾都有效。
-                    subscription = cast(GatewaySubscription, state.subscription)
-                    stream_task = asyncio.create_task(anext(subscription))
-                    continue
-                if stream_task is not None and stream_task in completed:
-                    try:
-                        item = stream_task.result()
-                    except StopAsyncIteration:
-                        stream_task = None
-                    else:
-                        await send(item.model_dump_json())
-                        stream_task = asyncio.create_task(anext(subscription))
-                    continue
-        finally:
-            for task in (receipt_task, ready_task, stream_task):
-                if task is not None and not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                *(task for task in (receipt_task, ready_task, stream_task) if task is not None),
-                return_exceptions=True,
-            )
-
+            reader.cancel()
+            writer.cancel()
+            await asyncio.gather(reader, writer, return_exceptions=True)
+            if connection.subscription is not None:
+                await connection.subscription.aclose()
 
 __all__ = ["WebSocketAdapter"]

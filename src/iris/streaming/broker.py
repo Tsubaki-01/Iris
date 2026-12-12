@@ -1,15 +1,4 @@
-"""进程内 live epoch、顺序、replay 与 fan-out owner。
-
-Broker 只在绑定 event loop 的线程内同步发布，不执行网络 I/O。
-
-Example:
-    broker = LiveStreamBroker(
-        replay_capacity_per_scope=256,
-        subscription_capacity=64,
-    )
-"""
-
-# region imports
+"""进程内有界回放与分订阅者的实时投递。"""
 
 from __future__ import annotations
 
@@ -18,433 +7,208 @@ import threading
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from contextlib import suppress
+from typing import NamedTuple
 
 from ..exceptions import IrisRunStateError
 from ..harness.streaming import LiveFact, LivePublisher
-from .models import (
-    LiveCursor,
-    LiveEnvelope,
-    LiveScope,
-    LiveStreamItem,
-    LiveSubscriptionRequest,
-    ReplayGap,
-    ReplayGapReason,
-    SubscriptionTerminal,
-)
-from .projection import _ProjectedLiveFact, project_live_fact
+from . import models as m
+from .projection import _PartialKey, project_live_fact
 
-# endregion
+type _ScopeKey = tuple[m.LiveScope, str]
 
-type _ScopeKey = tuple[LiveScope, str]
+class _StoredEnvelope(NamedTuple):
+    """回放保留原始事件，实时投递才使用合并键。"""
+    envelope: m.LiveEnvelope
+    key: _PartialKey | None
 
-
-@dataclass(frozen=True, slots=True)
-class _StoredEnvelope:
-    """Ring 和 subscription 共用的 envelope delivery metadata。"""
-
-    envelope: LiveEnvelope
-    critical: bool
-    coalescing_key: tuple[str, ...] | None
-
-
-@dataclass(frozen=True, slots=True)
-class _PendingDelivery:
-    """Subscription 内保留顺序的 data/control item。"""
-
-    item: LiveStreamItem
-    coalescing_key: tuple[str, ...] | None = None
-
-
-class LiveSubscription(AsyncIterator[LiveStreamItem]):
-    """单 consumer 的有界、可异步消费 live delivery。"""
+class LiveSubscription(AsyncIterator[m.LiveStreamItem]):
+    """先消费订阅时捕获的回放，再消费有界实时队列。"""
 
     def __init__(
-        self,
-        *,
-        broker: LiveStreamBroker,
-        scope: LiveScope,
-        scope_id: str,
-        capacity: int,
-        last_delivered_sequence: int,
+        self, *, broker: LiveStreamBroker, scope: m.LiveScope, scope_id: str,
+        capacity: int, last_delivered_sequence: int,
     ) -> None:
-        """创建只归属于一个 broker/scope 的 subscription。
+        self._broker, self._scope = broker, (scope, scope_id)
+        self._capacity, self._last = capacity, last_delivered_sequence
+        self._replay: deque[m.LiveStreamItem] = deque()
+        self._pending: OrderedDict[int | _PartialKey, m.LiveEnvelope] = OrderedDict()
+        self._ready, self._closed = asyncio.Event(), False
 
-        Args:
-            broker (LiveStreamBroker): 唯一 owner broker。
-            scope (LiveScope): Run 或 session scope。
-            scope_id (str): Scope identity。
-            capacity (int): Future-live pending envelope 上限。
-            last_delivered_sequence (int): 初始已知 live high-water。
-        """
-        self._broker = broker
-        self._scope = scope
-        self._scope_id = scope_id
-        self._capacity = capacity
-        self._last_delivered_sequence = last_delivered_sequence
-        self._replay: deque[_StoredEnvelope] = deque()
-        self._pending: deque[_PendingDelivery] = deque()
-        self._data_count = 0
-        self._ready = asyncio.Event()
-        self._accepting = True
-        self._closed = False
+    @property
+    def _data_count(self) -> int:
+        return len(self._pending)
 
-    def __aiter__(self) -> LiveSubscription:
-        """返回当前 subscription iterator。"""
-        return self
-
-    async def __anext__(self) -> LiveStreamItem:
-        """等待并返回下一条 envelope/control item。"""
+    async def __anext__(self) -> m.LiveStreamItem:
+        """按回放、实时、终态的顺序交付。"""
         self._broker._ensure_loop()
-        while True:
-            if self._replay:
-                stored = self._replay.popleft()
-                self._last_delivered_sequence = stored.envelope.live_sequence
-                if not self._replay and not self._pending:
-                    self._ready.clear()
-                return stored.envelope
-            if self._pending:
-                delivery = self._pending.popleft()
-                if isinstance(delivery.item, LiveEnvelope):
-                    self._data_count -= 1
-                    self._last_delivered_sequence = delivery.item.live_sequence
-                if not self._pending:
-                    self._ready.clear()
-                if isinstance(delivery.item, SubscriptionTerminal):
-                    self._closed = True
-                    self._broker._detach(self)
-                return delivery.item
-            if self._closed or not self._accepting:
-                raise StopAsyncIteration
+        while not (self._replay or self._pending or self._closed):
             self._ready.clear()
             await self._ready.wait()
+        if self._replay:
+            return self._replay.popleft()
+        if self._closed:
+            raise StopAsyncIteration
+        _, item = self._pending.popitem(last=False)
+        self._last = item.live_sequence
+        return item
 
     async def aclose(self) -> None:
-        """幂等关闭并只移除当前 subscription。"""
+        """撤销订阅并丢弃尚未交付的事件。"""
         self._broker._ensure_loop()
-        if self._closed:
-            return
-        self._closed = True
-        self._accepting = False
-        self._replay.clear()
         self._pending.clear()
-        self._data_count = 0
+        self._replay.clear()
+        self._closed = True
         self._ready.set()
         self._broker._detach(self)
+
+    def _finish(self, reason: m.SubscriptionTerminalReason, message: str) -> None:
+        self._closed = True
+        self._replay.extend(self._pending.values())
+        self._pending.clear()
+        self._replay.append(m.SubscriptionTerminal(reason=reason, message=message))
+        self._ready.set()
+
+    def _gap(self, reason: m.ReplayGapReason, cursor: m.LiveCursor) -> None:
+        self._replay.append(m.ReplayGap(
+            reason=reason, requested_cursor=cursor, current_epoch=self._broker._epoch
+        ))
 
     def _offer(self, stored: _StoredEnvelope) -> None:
-        """按 coalescing/critical 规则放入一条 future 或 replay envelope。"""
-        if not self._accepting:
-            return
-        if not stored.critical:
-            if stored.coalescing_key is not None and self._replace_partial(stored):
-                return
+        item, key = stored
+        # 同键更新移至队尾，使剩余事件仍按序号递增。
+        if key is not None:
+            self._pending.pop(key, None)
             if self._data_count >= self._capacity:
                 return
-            self._append_envelope(stored)
-            return
-        if self._data_count >= self._capacity:
-            self._evict_one_partial()
-        if self._data_count >= self._capacity:
-            self._mark_slow_consumer()
-            return
-        self._append_envelope(stored)
-
-    def _enqueue_replay(self, stored: _StoredEnvelope) -> None:
-        """把原子捕获的 bounded replay snapshot 放入独立队列。"""
-        self._replay.append(stored)
-        self._ready.set()
-
-    def _append_envelope(self, stored: _StoredEnvelope) -> None:
-        self._pending.append(
-            _PendingDelivery(
-                item=stored.envelope,
-                coalescing_key=stored.coalescing_key,
-            )
-        )
-        self._data_count += 1
-        self._ready.set()
-
-    def _replace_partial(self, stored: _StoredEnvelope) -> bool:
-        for delivery in self._pending:
-            if delivery.coalescing_key == stored.coalescing_key:
-                self._pending.remove(delivery)
-                self._pending.append(
-                    _PendingDelivery(
-                        item=stored.envelope,
-                        coalescing_key=stored.coalescing_key,
-                    )
-                )
-                self._ready.set()
-                return True
-        return False
-
-    def _evict_one_partial(self) -> None:
-        for delivery in self._pending:
-            if delivery.coalescing_key is not None:
-                self._pending.remove(delivery)
-                self._data_count -= 1
+        elif self._data_count >= self._capacity:
+            partial = next((k for k in self._pending if isinstance(k, tuple)), None)
+            if partial is None:
+                self._pending.clear()
+                self._gap("slow_consumer", m.LiveCursor.model_construct(
+                    stream_epoch=self._broker._epoch, scope=self._scope[0],
+                    scope_id=self._scope[1], after_live_sequence=self._last,
+                ))
+                self._finish("slow_consumer",
+                             "Live subscription 因消费过慢已关闭，请执行 durable sync")
+                self._broker._detach(self)
                 return
-
-    def _mark_slow_consumer(self) -> None:
-        self._pending = deque(
-            delivery for delivery in self._pending if not isinstance(delivery.item, LiveEnvelope)
-        )
-        self._data_count = 0
-        replay_high_water = (
-            self._replay[-1].envelope.live_sequence
-            if self._replay
-            else self._last_delivered_sequence
-        )
-        cursor = LiveCursor(
-            stream_epoch=self._broker._epoch,
-            scope=self._scope,
-            scope_id=self._scope_id,
-            after_live_sequence=max(self._last_delivered_sequence, replay_high_water),
-        )
-        self._pending.append(
-            _PendingDelivery(
-                item=ReplayGap(
-                    reason="slow_consumer",
-                    requested_cursor=cursor,
-                    current_epoch=self._broker._epoch,
-                ),
-            )
-        )
-        self._pending.append(
-            _PendingDelivery(
-                item=SubscriptionTerminal(
-                    reason="slow_consumer",
-                    message="Live subscription 因消费过慢已关闭，请执行 durable sync",
-                ),
-            )
-        )
-        self._accepting = False
+            del self._pending[partial]
+        self._pending[item.live_sequence if key is None else key] = item
         self._ready.set()
-        self._broker._detach(self)
-
-    def _enqueue_gap(
-        self,
-        reason: ReplayGapReason,
-        cursor: LiveCursor,
-    ) -> None:
-        self._pending.append(
-            _PendingDelivery(
-                item=ReplayGap(
-                    reason=reason,
-                    requested_cursor=cursor,
-                    current_epoch=self._broker._epoch,
-                ),
-            )
-        )
-        self._ready.set()
-
-    def _broker_closed(self) -> None:
-        if not self._accepting:
-            return
-        self._accepting = False
-        self._pending.append(
-            _PendingDelivery(
-                item=SubscriptionTerminal(
-                    reason="broker_closed",
-                    message="Live stream broker 已关闭",
-                ),
-            )
-        )
-        self._ready.set()
-
 
 class LiveStreamBroker(LivePublisher):
-    """唯一拥有 live epoch、sequence、rings 与 subscriptions 的 broker。"""
+    """在绑定的事件循环中分配序号、保留回放并同步发布。"""
 
     def __init__(
-        self,
-        *,
-        replay_capacity_per_scope: int,
-        subscription_capacity: int,
+        self, *, replay_capacity_per_scope: int, subscription_capacity: int,
         max_replay_scopes: int = 256,
     ) -> None:
-        """创建显式有界的进程内 broker。
-
-        Args:
-            replay_capacity_per_scope (int): 每个 run/session ring 的 envelope 上限。
-            subscription_capacity (int): 每个 consumer 的 pending envelope 上限。
-            max_replay_scopes (int): 全局保留 replay ring 的 scope 上限，默认 256。
-
-        Raises:
-            ValueError: 任一 capacity 不是有限正整数。
-        """
-        _require_positive_capacity(replay_capacity_per_scope, "replay_capacity_per_scope")
-        _require_positive_capacity(subscription_capacity, "subscription_capacity")
-        _require_positive_capacity(max_replay_scopes, "max_replay_scopes")
+        for name, value in (("replay_capacity_per_scope", replay_capacity_per_scope),
+                            ("subscription_capacity", subscription_capacity),
+                            ("max_replay_scopes", max_replay_scopes)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} 必须是正整数")
         self._replay_capacity = replay_capacity_per_scope
-        self._subscription_capacity = subscription_capacity
-        self._max_replay_scopes = max_replay_scopes
+        self._capacity, self._max_scopes = subscription_capacity, max_replay_scopes
         self._epoch = uuid.uuid4().hex
         self._sequences: dict[_ScopeKey, int] = {}
         self._rings: OrderedDict[_ScopeKey, deque[_StoredEnvelope]] = OrderedDict()
         self._sequence_floor = 0
-        self._subscriptions: set[LiveSubscription] = set()
+        self._subscriptions: dict[_ScopeKey, set[LiveSubscription]] = {}
         self._closed = False
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread_id: int | None = None
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            self._loop = loop
-            self._thread_id = threading.get_ident()
+        self._owner: tuple[asyncio.AbstractEventLoop, int] | None = None
+        with suppress(RuntimeError):
+            self._owner = (asyncio.get_running_loop(), threading.get_ident())
 
     def publish(self, fact: LiveFact) -> None:
-        """同步投影并 fan-out 一条 trusted fact。"""
-        self._ensure_loop()
-        if self._closed:
-            raise IrisRunStateError("LiveStreamBroker 已关闭")
-        for projected in project_live_fact(fact):
-            self._publish_projected(projected)
-
-    def subscribe(self, request: LiveSubscriptionRequest) -> LiveSubscription:
-        """原子捕获 high-water、预填 replay/control 并登记 future live。"""
-        self._ensure_loop()
-        if self._closed:
-            raise IrisRunStateError("LiveStreamBroker 已关闭")
-        key = (request.scope, request.scope_id)
-        if key in self._rings:
+        """同步发布到事件关联的各个范围。"""
+        self._ensure_loop(require_open=True)
+        for event in project_live_fact(fact):
+            key = (event.scope, event.scope_id)
+            sequence = self._sequences.get(key, self._sequence_floor) + 1
+            self._sequences[key] = sequence
+            envelope = m.LiveEnvelope.model_construct(
+                stream_epoch=self._epoch, scope=event.scope, scope_id=event.scope_id,
+                live_sequence=sequence, kind=event.kind, run_id=event.run_id,
+                session_id=event.session_id, activation_id=event.activation_id,
+                durable_sequence=event.durable_sequence, lineage=event.lineage,
+                payload=event.payload,
+            )
+            stored = _StoredEnvelope(envelope, event.coalescing_key)
+            if key not in self._rings:
+                self._rings[key] = deque(maxlen=self._replay_capacity)
+            self._rings[key].append(stored)
             self._rings.move_to_end(key)
-        high_water = self._sequences.get(key, 0)
-        cursor = request.cursor
-        initial_sequence = (
-            cursor.after_live_sequence
-            if cursor is not None
-            and cursor.stream_epoch == self._epoch
-            and key in self._sequences
-            and cursor.after_live_sequence <= high_water
-            else high_water
-        )
-        subscription = LiveSubscription(
-            broker=self,
-            scope=request.scope,
-            scope_id=request.scope_id,
-            capacity=self._subscription_capacity,
-            last_delivered_sequence=initial_sequence,
-        )
-        if cursor is not None:
-            self._prepare_replay(subscription, key, cursor, high_water)
-        self._subscriptions.add(subscription)
-        return subscription
+            if len(self._rings) > self._max_scopes:
+                evicted, _ = self._rings.popitem(last=False)
+                self._release_sequence(evicted)
+            for subscription in tuple(self._subscriptions.get(key, ())):
+                subscription._offer(stored)
+
+    def subscribe(self, request: m.LiveSubscriptionRequest) -> LiveSubscription:
+        """同一轮事件循环内捕获回放与后续投递的分界。"""
+        self._ensure_loop(require_open=True)
+        key = request.scope, request.scope_id
+        if ring := self._rings.get(key):
+            self._rings.move_to_end(key)
+        high = self._sequences.get(key, 0)
+        sub = LiveSubscription(broker=self, scope=request.scope, scope_id=request.scope_id,
+                               capacity=self._capacity, last_delivered_sequence=high)
+        if (cursor := request.cursor) is not None:
+            after = cursor.after_live_sequence
+            if cursor.stream_epoch != self._epoch:
+                sub._gap("epoch_changed", cursor)
+            elif after > high or key not in self._sequences:
+                sub._gap("unknown_cursor", cursor)
+            elif not ring or after < ring[0].envelope.live_sequence - 1:
+                sub._last = after
+                sub._gap("cursor_expired" if ring else "unknown_cursor", cursor)
+            else:
+                # 慢订阅终止前也会完整交付回放，缺口只从 high 之后开始。
+                sub._replay.extend(e for e, _ in ring if e.live_sequence > after)
+        self._subscriptions.setdefault(key, set()).add(sub)
+        return sub
 
     def current_epoch(self) -> str:
-        """返回当前进程内 broker epoch。"""
+        """返回当前进程内的回放代号。"""
         self._ensure_loop()
         return self._epoch
 
     def close(self) -> None:
-        """幂等关闭 broker，并为每个 active subscription 排入唯一终态。"""
+        """停止发布，每个活跃订阅在排空后收到一次终态。"""
         self._ensure_loop()
-        if self._closed:
-            return
         self._closed = True
-        subscriptions = tuple(self._subscriptions)
+        for group in self._subscriptions.values():
+            for sub in group:
+                sub._finish("broker_closed", "Live stream broker 已关闭")
         self._subscriptions.clear()
         self._rings.clear()
         self._sequences.clear()
-        for subscription in subscriptions:
-            subscription._broker_closed()
 
-    def _publish_projected(self, projected: _ProjectedLiveFact) -> None:
-        key = (projected.scope, projected.scope_id)
-        sequence = self._sequences.get(key, self._sequence_floor) + 1
-        self._sequences[key] = sequence
-        envelope = LiveEnvelope.model_construct(
-            stream_epoch=self._epoch,
-            scope=projected.scope,
-            scope_id=projected.scope_id,
-            live_sequence=sequence,
-            kind=projected.kind,
-            run_id=projected.run_id,
-            session_id=projected.session_id,
-            activation_id=projected.activation_id,
-            durable_sequence=projected.durable_sequence,
-            payload=projected.payload,
-            lineage=projected.lineage,
-        )
-        stored = _StoredEnvelope(
-            envelope=envelope,
-            critical=projected.critical,
-            coalescing_key=projected.coalescing_key,
-        )
-        ring = self._rings.setdefault(
-            key,
-            deque(maxlen=self._replay_capacity),
-        )
-        ring.append(stored)
-        self._rings.move_to_end(key)
-        if len(self._rings) > self._max_replay_scopes:
-            evicted_key, _ = self._rings.popitem(last=False)
-            self._release_sequence(evicted_key)
-        for subscription in tuple(self._subscriptions):
-            if (
-                subscription._scope == projected.scope
-                and subscription._scope_id == projected.scope_id
-            ):
-                subscription._offer(stored)
-
-    def _prepare_replay(
-        self,
-        subscription: LiveSubscription,
-        key: _ScopeKey,
-        cursor: LiveCursor,
-        high_water: int,
-    ) -> None:
-        if cursor.stream_epoch != self._epoch:
-            subscription._enqueue_gap("epoch_changed", cursor)
-            return
-        if key not in self._rings or cursor.after_live_sequence > high_water:
-            subscription._enqueue_gap("unknown_cursor", cursor)
-            return
-        ring = self._rings[key]
-        oldest_sequence = ring[0].envelope.live_sequence
-        if cursor.after_live_sequence < oldest_sequence - 1:
-            subscription._enqueue_gap("cursor_expired", cursor)
-            return
-        for stored in ring:
-            if cursor.after_live_sequence < stored.envelope.live_sequence <= high_water:
-                subscription._enqueue_replay(stored)
-
-    def _detach(self, subscription: LiveSubscription) -> None:
-        self._subscriptions.discard(subscription)
-        key = (subscription._scope, subscription._scope_id)
-        if key not in self._rings:
-            self._release_sequence(key)
+    def _detach(self, sub: LiveSubscription) -> None:
+        if group := self._subscriptions.get(sub._scope):
+            group.discard(sub)
+            if not group:
+                del self._subscriptions[sub._scope]
+                self._release_sequence(sub._scope)
 
     def _release_sequence(self, key: _ScopeKey) -> None:
-        """只回收无活跃订阅的序号，并为重建 scope 留出可检测的缺口。"""
-        if any((item._scope, item._scope_id) == key for item in self._subscriptions):
-            return
-        sequence = self._sequences.pop(key, None)
-        if sequence is not None:
-            # 无需保留每个旧 scope 的 tombstone，也不会在同一 epoch 重用其序号。
-            self._sequence_floor = max(self._sequence_floor, sequence + 1)
+        if key not in self._rings and key not in self._subscriptions:
+            # 重建已淘汰的范围时留下缺口，旧游标可以检测回放过期。
+            if (sequence := self._sequences.pop(key, None)) is not None:
+                self._sequence_floor = max(self._sequence_floor, sequence + 1)
 
-    def _ensure_loop(self) -> None:
+    def _ensure_loop(self, *, require_open: bool = False) -> None:
         try:
-            loop = asyncio.get_running_loop()
+            owner = asyncio.get_running_loop(), threading.get_ident()
         except RuntimeError as exc:
             raise IrisRunStateError("LiveStreamBroker 操作必须发生在绑定 event loop 内") from exc
-        thread_id = threading.get_ident()
-        if self._loop is None:
-            self._loop = loop
-            self._thread_id = thread_id
-            return
-        if self._loop is not loop or self._thread_id != thread_id:
+        if self._owner is None:
+            self._owner = owner
+        elif self._owner != owner:
             raise IrisRunStateError("LiveStreamBroker 不支持跨 event loop/thread 调用")
-
-
-def _require_positive_capacity(value: int, name: str) -> None:
-    """只接受非 bool 的正整数 capacity。"""
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} 必须是正整数")
-
+        if require_open and self._closed:
+            raise IrisRunStateError("LiveStreamBroker 已关闭")
 
 __all__ = ["LiveStreamBroker", "LiveSubscription"]

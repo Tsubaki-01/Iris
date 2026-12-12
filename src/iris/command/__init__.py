@@ -17,19 +17,8 @@ from .models import (
 from .service import CommandBinding, CommandService, StopOperation
 
 __all__ = [
-    "CommandEnvironment",
-    "CommandOutcome",
-    "CommandOutputStats",
-    "CommandRequest",
-    "CommandService",
-    "CommandStatus",
-    "CommandStopSlot",
-    "CommandBinding",
-    "CommandConfig",
-    "CommandMode",
-    "CommandScope",
-    "CommandStopReceipt",
-    "StopOperation",
-    "PythonCode",
-    "ShellCommand",
+    "CommandEnvironment", "CommandOutcome", "CommandOutputStats", "CommandRequest",
+    "CommandService", "CommandStatus", "CommandStopSlot", "CommandBinding", "CommandConfig",
+    "CommandMode", "CommandScope", "CommandStopReceipt", "StopOperation",
+    "PythonCode", "ShellCommand",
 ]

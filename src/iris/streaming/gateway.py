@@ -1,21 +1,4 @@
-"""Exact-session streaming gateway 与 durable sync 组合层。
-
-Gateway 不拥有认证、网络连接或 durable mutation；host 完成授权后，才把 typed command
-交给本模块。
-
-Example:
-    gateway = StreamingGateway(
-        runner=runner,
-        manager=manager,
-        broker=broker,
-        session_id="default",
-        durable_page_size=64,
-    )
-"""
-
-# region imports
-
-from __future__ import annotations
+"""将指定会话的运行控制、持久记录与实时订阅组合为宿主接口。"""
 
 import logging
 from collections.abc import AsyncIterator, Sequence
@@ -25,387 +8,199 @@ from ..exceptions import IrisError, IrisRunConflictError, IrisRunStateError
 from ..harness import AgentRunner, SessionManager
 from ..lifecycle import RunResult, RunToolCallRecord
 from ..message import ToolResultBlock, ToolUseBlock
+from . import models as m
 from .broker import LiveStreamBroker, LiveSubscription
-from .models import (
-    CancelAccepted,
-    CancelCommand,
-    CommandReceipt,
-    CommandRejected,
-    DurableRunCursor,
-    DurableRunPage,
-    DurableRunSnapshot,
-    DurableSnapshot,
-    DurableSync,
-    DurableSyncItem,
-    GatewayCommand,
-    GatewayStreamItem,
-    LiveEnvelope,
-    LiveSubscriptionRequest,
-    ResumeAccepted,
-    ResumeCommand,
-    SnapshotAccepted,
-    SnapshotCommand,
-    SubmitAccepted,
-    SubmitCommand,
-    SubscribeCommand,
-    SyncAccepted,
-    SyncCommand,
-)
-
-# endregion
 
 logger = logging.getLogger(__name__)
 
-
-class GatewaySubscription(AsyncIterator[GatewayStreamItem]):
-    """先交付可选 durable 事件页，再消费 broker live subscription。"""
+class GatewaySubscription(AsyncIterator[m.GatewayStreamItem]):
+    """先交付可选的持久事件页，再按会话策略过滤实时订阅。"""
 
     def __init__(
-        self,
-        *,
-        subscription: LiveSubscription,
-        stream_epoch: str,
-        request: SubscribeCommand,
-        initial_sync: DurableSync | None,
-        allow_thinking: bool,
-        allow_tool_arguments: bool,
+        self, *, subscription: LiveSubscription, stream_epoch: str, request: m.SubscribeCommand,
+        initial_sync: m.DurableSync | None, allow_thinking: bool, allow_tool_arguments: bool,
     ) -> None:
-        """绑定一个 broker subscription 与当前 gateway disclosure policy。"""
-        self._subscription = subscription
-        self._initial_item = (
-            DurableSyncItem(sync=initial_sync) if initial_sync is not None else None
-        )
-        self._allow_thinking = allow_thinking
-        self._allow_tool_arguments = allow_tool_arguments
+        self._subscription, self._initial_sync = subscription, initial_sync
+        self._allow_thinking, self._allow_tool_arguments = allow_thinking, allow_tool_arguments
         self._closed = False
         self.stream_epoch = stream_epoch
-        self.scope = request.scope
-        self.scope_id = request.scope_id
+        self.scope, self.scope_id = request.scope, request.scope_id
 
-    def __aiter__(self) -> GatewaySubscription:
-        """返回当前 subscription iterator。"""
-        return self
-
-    async def __anext__(self) -> GatewayStreamItem:
-        """返回下一条 policy-filtered gateway stream item。"""
-        if self._closed:
-            raise StopAsyncIteration
-        if self._initial_item is not None:
-            item = self._initial_item
-            self._initial_item = None
-            return item
-        while True:
-            try:
-                item = await anext(self._subscription)
-            except StopAsyncIteration:
-                self._closed = True
-                raise
-            if not isinstance(item, LiveEnvelope):
+    async def __anext__(self) -> m.GatewayStreamItem:
+        """消费一条允许投递的事件，保留原始实时序号。"""
+        if self._initial_sync is not None:
+            sync, self._initial_sync = self._initial_sync, None
+            return m.DurableSyncItem.model_construct(sync=sync)
+        async for item in self._subscription:
+            if not isinstance(item, m.LiveEnvelope):
                 return item
-            filtered = self._filter_envelope(item)
-            if filtered is not None:
-                return filtered
+            payload = item.payload
+            channel = payload.get("channel")
+            if not self._allow_thinking and "thinking" in (channel, payload.get("block_kind")):
+                continue
+            if not self._allow_tool_arguments:
+                if channel in ("tool_name", "tool_arguments"):
+                    continue
+                if "tool_name" in payload:
+                    public = {k: v for k, v in payload.items() if k != "tool_name"}
+                    return item.model_copy(update={"payload": public})
+            return item
+        self._closed = True
+        raise StopAsyncIteration
 
     async def aclose(self) -> None:
-        """幂等关闭 observation，不触发任何 run cancellation。"""
-        if self._closed:
-            return
-        self._closed = True
-        self._initial_item = None
-        await self._subscription.aclose()
-
-    def _filter_envelope(self, envelope: LiveEnvelope) -> LiveEnvelope | None:
-        """应用 gateway disclosure policy，不重新解析 trusted payload。"""
-        channel = envelope.payload.get("channel")
-        block_kind = envelope.payload.get("block_kind")
-        if not self._allow_thinking and (channel == "thinking" or block_kind == "thinking"):
-            return None
-        if not self._allow_tool_arguments and channel in {
-            "tool_name",
-            "tool_arguments",
-        }:
-            return None
-        if self._allow_tool_arguments or "tool_name" not in envelope.payload:
-            return envelope
-        payload = dict(envelope.payload)
-        payload.pop("tool_name", None)
-        return envelope.model_copy(update={"payload": payload})
-
+        """仅关闭观察，不取消运行。"""
+        if not self._closed:
+            self._closed = True
+            self._initial_sync = None
+            await self._subscription.aclose()
 
 class StreamingGateway:
-    """绑定 exact runner、manager、broker 与 session 的 typed gateway。"""
+    """绑定特定会话、运行器和实时事件源的命令入口。"""
 
     def __init__(
-        self,
-        *,
-        runner: AgentRunner,
-        manager: SessionManager,
-        broker: LiveStreamBroker,
-        session_id: str,
-        durable_page_size: int,
-        allow_thinking: bool = False,
+        self, *, runner: AgentRunner, manager: SessionManager, broker: LiveStreamBroker,
+        session_id: str, durable_page_size: int, allow_thinking: bool = False,
         allow_tool_arguments: bool = False,
     ) -> None:
-        """验证一次 session/capacity binding，不读取 store 或启动 task。
-
-        Args:
-            runner (AgentRunner): Exact durable read owner。
-            manager (SessionManager): Exact-session command owner。
-            broker (LiveStreamBroker): 唯一 live fan-out owner。
-            session_id (str): Host 已授权的 bound session。
-            durable_page_size (int): 每个 run page 的最大 event 数。
-            allow_thinking (bool): 是否向远端暴露 thinking channel。
-            allow_tool_arguments (bool): 是否向远端暴露工具参数与 live tool name。
-
-        Raises:
-            IrisRunStateError: Session id 空白或 page size 非正整数。
-            IrisRunConflictError: Manager 绑定了不同 session。
-        """
-        normalized_session_id = session_id.strip()
-        if not normalized_session_id:
+        self._session_id = session_id.strip()
+        if not self._session_id:
             raise IrisRunStateError("session_id 不能为空")
-        if manager._session_id != normalized_session_id:
+        if manager._session_id != self._session_id:
             raise IrisRunConflictError("SessionManager 不属于 gateway bound session")
-        if (
-            isinstance(durable_page_size, bool)
-            or not isinstance(durable_page_size, int)
-            or durable_page_size <= 0
-        ):
+        if (isinstance(durable_page_size, bool) or not isinstance(durable_page_size, int)
+                or durable_page_size <= 0):
             raise IrisRunStateError("durable_page_size 必须是正整数")
-        self._runner = runner
-        self._manager = manager
-        self._broker = broker
-        self._session_id = normalized_session_id
+        self._runner, self._manager, self._broker = runner, manager, broker
         self._durable_page_size = durable_page_size
-        self._allow_thinking = allow_thinking
-        self._allow_tool_arguments = allow_tool_arguments
+        self._allow_thinking, self._allow_tool_arguments = allow_thinking, allow_tool_arguments
 
     @property
     def session_id(self) -> str:
-        """返回 host 已授权并绑定的 session identity。"""
+        """宿主已授权的会话标识。"""
         return self._session_id
 
-    def subscribe(self, request: SubscribeCommand) -> GatewaySubscription:
-        """验证 scope binding，并创建无 network task 的 gateway subscription。
-
-        Args:
-            request (SubscribeCommand): 已在 raw boundary 校验的订阅请求。
-
-        Returns:
-            GatewaySubscription: 可选先交付 durable sync 的 observation iterator。
-
-        Raises:
-            IrisRunConflictError: Scope 或 known run 不属于 bound session。
-            IrisRunNotFoundError: 由 runner 在 run 不存在时抛出。
-        """
-        self._require_scope_binding(request.scope, request.scope_id)
-        initial_sync = (
-            self.durable_sync(request.durable_cursors) if request.durable_cursors else None
-        )
-        subscription = self._broker.subscribe(
-            LiveSubscriptionRequest.model_construct(
-                scope=request.scope,
-                scope_id=request.scope_id,
-                cursor=request.cursor,
-            )
+    def subscribe(self, request: m.SubscribeCommand) -> GatewaySubscription:
+        """校验订阅范围和所有同步目标后建立实时订阅。"""
+        if request.scope == "resource":
+            raise IrisRunConflictError("resource 订阅应由宿主的资源绑定 broker 提供")
+        if request.scope == "run":
+            self._require_run(request.scope_id)
+        elif request.scope_id != self.session_id:
+            raise IrisRunConflictError("session scope 不属于 gateway bound session")
+        sync = self.durable_sync(request.durable_cursors) if request.durable_cursors else None
+        live = m.LiveSubscriptionRequest.model_construct(
+            scope=request.scope, scope_id=request.scope_id, cursor=request.cursor
         )
         return GatewaySubscription(
-            subscription=subscription,
-            stream_epoch=self._broker.current_epoch(),
-            request=request,
-            initial_sync=initial_sync,
-            allow_thinking=self._allow_thinking,
+            subscription=self._broker.subscribe(live), stream_epoch=self._broker.current_epoch(),
+            request=request, initial_sync=sync, allow_thinking=self._allow_thinking,
             allow_tool_arguments=self._allow_tool_arguments,
         )
 
-    async def handle(self, command: GatewayCommand) -> CommandReceipt:
-        """把 typed command 路由到 exact manager 或 durable read facade。"""
+    async def handle(self, command: m.GatewayCommand) -> m.CommandReceipt:
+        """路由已解析命令，拒绝时只返回错误码与公开消息。"""
+        rid = command.request_id
         try:
-            if isinstance(command, SubmitCommand):
+            if isinstance(command, m.SubmitCommand):
                 receipt = await self._manager.submit(
-                    command.input,
-                    mode=command.mode,
-                    options=command.options,
+                    command.input, mode=command.mode, options=command.options
                 )
-                return SubmitAccepted(request_id=command.request_id, receipt=receipt)
-            if isinstance(command, ResumeCommand):
-                resume_receipt = await self._manager.admit_resume(
-                    interaction_id=command.interaction_id,
-                    response=command.response,
+                return m.SubmitAccepted(request_id=rid, receipt=receipt)
+            if isinstance(command, m.ResumeCommand):
+                resumed = await self._manager.admit_resume(
+                    interaction_id=command.interaction_id, response=command.response
                 )
-                return ResumeAccepted(request_id=command.request_id, receipt=resume_receipt)
-            if isinstance(command, CancelCommand):
+                return m.ResumeAccepted(request_id=rid, receipt=resumed)
+            if isinstance(command, m.CancelCommand):
                 run = await self._manager.interrupt(reason=command.reason)
-                return CancelAccepted(request_id=command.request_id, run=run)
-            if isinstance(command, SyncCommand):
-                return SyncAccepted(
-                    request_id=command.request_id,
-                    sync=self.durable_sync(command.cursors),
-                )
-            if isinstance(command, SnapshotCommand):
-                return SnapshotAccepted(
-                    request_id=command.request_id,
-                    snapshot=self.durable_snapshot(command.run_ids),
-                )
+                return m.CancelAccepted(request_id=rid, run=run)
+            if isinstance(command, m.SyncCommand):
+                return m.SyncAccepted(request_id=rid, sync=self.durable_sync(command.cursors))
+            if isinstance(command, m.SnapshotCommand):
+                snapshot = self.durable_snapshot(command.run_ids)
+                return m.SnapshotAccepted(request_id=rid, snapshot=snapshot)
             assert_never(command)
         except IrisError as exc:
-            return CommandRejected(
-                request_id=command.request_id,
-                command_kind=command.kind,
-                code=exc.runtime_code,
-                message=exc.message,
-            )
+            code, message = exc.runtime_code, exc.message
         except Exception as exc:
-            logger.warning(
-                "streaming gateway command 处理失败",
-                extra={
-                    "request_id": command.request_id,
-                    "command_kind": command.kind,
-                    "session_id": self._session_id,
-                    "exception_type": type(exc).__qualname__,
-                },
-            )
-            return CommandRejected(
-                request_id=command.request_id,
-                command_kind=command.kind,
-                code="INTERNAL_ERROR",
-                message="命令处理失败",
-            )
+            logger.warning("streaming gateway command 处理失败", extra={
+                "request_id": rid, "command_kind": command.kind,
+                "session_id": self.session_id, "exception_type": type(exc).__qualname__,
+            })
+            code, message = "INTERNAL_ERROR", "命令处理失败"
+        return m.CommandRejected(request_id=rid, command_kind=command.kind,
+                                 code=code, message=message)
 
-    def durable_sync(self, cursors: Sequence[DurableRunCursor]) -> DurableSync:
-        """按 caller-known run 顺序读取有限事件页，不加载完整状态。"""
-        for cursor in cursors:
-            self._require_scope_binding("run", cursor.run_id)
-
-        pages: list[DurableRunPage] = []
-        for cursor in cursors:
-            events = self._runner.list_events(
-                cursor.run_id,
-                cursor.after_sequence,
-                limit=self._durable_page_size + 1,
-            )
-            page_events = tuple(events[: self._durable_page_size])
-            next_cursor = (
-                DurableRunCursor.model_construct(
-                    run_id=cursor.run_id,
-                    after_sequence=page_events[-1].sequence,
-                )
-                if len(events) > self._durable_page_size
-                else None
-            )
-            pages.append(
-                DurableRunPage.model_construct(
-                    run_id=cursor.run_id,
-                    events=page_events,
-                    next_cursor=next_cursor,
-                )
-            )
-        return DurableSync.model_construct(session_id=self._session_id, runs=tuple(pages))
-
-    def durable_snapshot(self, run_ids: Sequence[str]) -> DurableSnapshot:
-        """按需读取指定 run 的当前状态、结果与工具记录。
-
-        Args:
-            run_ids (Sequence[str]): Caller 已知的 run，按输入顺序返回。
-
-        Returns:
-            DurableSnapshot: 应用 gateway disclosure policy 后的状态快照。
-
-        Raises:
-            IrisRunConflictError: 任一 run 不属于 bound session。
-            IrisRunNotFoundError: 任一 run 不存在。
-        """
-        runs = [self._runner.get_run(run_id) for run_id in run_ids]
-        for run in runs:
-            self._require_scope_binding("run", run.run_id)
-        return DurableSnapshot.model_construct(
-            session_id=self._session_id,
-            runs=tuple(
-                DurableRunSnapshot.model_construct(
-                    run=run,
-                    result=self._filter_result(self._runner.get_result(run.run_id)),
-                    tool_calls=tuple(
-                        self._filter_tool_calls(self._runner.list_tool_calls(run.run_id))
-                    ),
-                )
-                for run in runs
-            ),
-        )
-
-    def _require_scope_binding(self, scope: str, scope_id: str) -> None:
-        """验证 subscription scope 只属于 bound session。"""
-        if scope in {"session", "session_tree"}:
-            if scope_id != self._session_id:
-                raise IrisRunConflictError("session scope 不属于 gateway bound session")
-            return
-        if scope == "resource":
-            raise IrisRunConflictError("resource 订阅应由宿主的资源绑定 broker 提供")
-        run = self._runner.get_run_control(scope_id)
-        if run.session_id != self._session_id:
-            lineage = self._runner.get_run_lineage(scope_id)
-            if lineage is None or lineage.root_session_id != self._session_id:
+    def _require_run(self, run_id: str) -> None:
+        if self._runner.get_run_control(run_id).session_id != self.session_id:
+            lineage = self._runner.get_run_lineage(run_id)
+            if lineage is None or lineage.root_session_id != self.session_id:
                 raise IrisRunConflictError("run scope 不属于 gateway bound session tree")
 
-    def _filter_tool_calls(
-        self,
-        tool_calls: Sequence[RunToolCallRecord],
-    ) -> list[RunToolCallRecord]:
-        """投影 durable tool arguments 与 remote-safe result fields。"""
-        filtered: list[RunToolCallRecord] = []
-        for call in tool_calls:
-            updates: dict[str, object] = {}
-            if not self._allow_tool_arguments:
-                updates["arguments"] = {}
-            if call.result is not None:
-                result = call.result
-                error = (
-                    result.error.model_copy(update={"details": {}})
-                    if result.error is not None
-                    else None
-                )
-                updates["result"] = result.model_copy(
-                    update={
-                        "error": error,
-                        "data": {},
-                        "artifact": None,
-                        "stats": {},
-                        "metadata": {},
-                    }
-                )
-            filtered.append(call.model_copy(update=updates) if updates else call)
-        return filtered
+    def durable_sync(self, cursors: Sequence[m.DurableRunCursor]) -> m.DurableSync:
+        """按调用方指定顺序读取事件页，多读一条判断是否有下一页。"""
+        for cursor in cursors:
+            self._require_run(cursor.run_id)
+        pages = []
+        size = self._durable_page_size
+        for cursor in cursors:
+            run = cursor.run_id
+            events = self._runner.list_events(run, cursor.after_sequence, limit=size + 1)
+            next_cursor = m.DurableRunCursor.model_construct(
+                run_id=run, after_sequence=events[size - 1].sequence
+            ) if len(events) > size else None
+            pages.append(m.DurableRunPage.model_construct(
+                run_id=run, events=tuple(events[:size]), next_cursor=next_cursor
+            ))
+        return m.DurableSync.model_construct(session_id=self.session_id, runs=tuple(pages))
+
+    def durable_snapshot(self, run_ids: Sequence[str]) -> m.DurableSnapshot:
+        """按需返回经过过滤的运行状态、结果与工具记录。"""
+        runs = [self._runner.get_run(run_id) for run_id in run_ids]
+        for run in runs:
+            self._require_run(run.run_id)
+        snapshots = tuple(m.DurableRunSnapshot.model_construct(
+            run=run, result=self._filter_result(self._runner.get_result(run.run_id)),
+            tool_calls=tuple(map(self._filter_call, self._runner.list_tool_calls(run.run_id))),
+        ) for run in runs)
+        return m.DurableSnapshot.model_construct(session_id=self.session_id, runs=snapshots)
+
+    def _filter_call(self, call: RunToolCallRecord) -> RunToolCallRecord:
+        updates: dict[str, object] = {} if self._allow_tool_arguments else {"arguments": {}}
+        if (result := call.result) is not None:
+            error = result.error.model_copy(update={"details": {}}) if result.error else None
+            updates["result"] = result.model_copy(update={
+                "error": error, "data": {}, "artifact": None, "stats": {}, "metadata": {},
+            })
+        return call.model_copy(update=updates) if updates else call
 
     def _filter_result(self, result: RunResult | None) -> RunResult | None:
-        """投影 remote-safe result，并按 policy 处理工具参数。"""
         if result is None:
-            return result
+            return None
         updates: dict[str, object] = {}
-        assistant = result.assistant_message
-        if assistant is not None:
+        if (assistant := result.assistant_message) is not None:
             content = assistant.content
             if not isinstance(content, str):
                 content = [
                     block.model_copy(update={"input": {}})
                     if isinstance(block, ToolUseBlock) and not self._allow_tool_arguments
                     else block.model_copy(update={"metadata": {}})
-                    if isinstance(block, ToolResultBlock)
-                    else block
+                    if isinstance(block, ToolResultBlock) else block
                     for block in content
                 ]
             updates["assistant_message"] = assistant.model_copy(
                 update={"content": content, "metadata": {}}
             )
-        interaction = result.pending_interaction
-        if interaction is not None:
-            tool_call_updates: dict[str, object] = {"workspace_root": "<redacted>"}
+        if (interaction := result.pending_interaction) is not None:
+            fields: dict[str, object] = {"workspace_root": "<redacted>"}
             if not self._allow_tool_arguments:
-                tool_call_updates["arguments"] = {}
-            tool_call = interaction.request.tool_call.model_copy(update=tool_call_updates)
-            request = interaction.request.model_copy(update={"tool_call": tool_call})
+                fields["arguments"] = {}
+            call = interaction.request.tool_call.model_copy(update=fields)
+            request = interaction.request.model_copy(update={"tool_call": call})
             updates["pending_interaction"] = interaction.model_copy(update={"request": request})
         if result.error is not None:
             updates["error"] = result.error.model_copy(update={"details": {}})
         return result.model_copy(update=updates) if updates else result
-
 
 __all__ = ["GatewaySubscription", "StreamingGateway"]

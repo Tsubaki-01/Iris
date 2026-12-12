@@ -1,5 +1,4 @@
 """本地 Docker 资源配置的原始输入边界。"""
-
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -9,9 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 class DockerConfig(BaseModel):
     """单个 root 共享的本地 Linux 容器配置。"""
-
     model_config = ConfigDict(extra="forbid", frozen=True)
-
     image: str = Field(default="iris-command:local", min_length=1)
     endpoint: str | None = None
     network: Literal["none", "bridge"] = "none"
@@ -27,15 +24,11 @@ class DockerConfig(BaseModel):
         if value is None:
             return None
         endpoint = urlsplit(value)
-        if (
-            value.startswith("unix:///")
-            and len(endpoint.path) > 1
-            and not endpoint.netloc
-            and not endpoint.query
-            and not endpoint.fragment
-        ) or re.fullmatch(r"npipe:////\./pipe/[^/\\?#]+", value):
+        local_socket = value.startswith("unix:///") and len(endpoint.path) > 1
+        if local_socket and not (endpoint.netloc or endpoint.query or endpoint.fragment):
+            return value
+        if re.fullmatch(r"npipe:////\./pipe/[^/\\?#]+", value):
             return value
         raise ValueError("endpoint 必须为本地 unix:/// socket 或 npipe:////./pipe/ 管道")
-
 
 __all__ = ["DockerConfig"]

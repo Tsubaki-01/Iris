@@ -1,46 +1,49 @@
-"""延迟工具发现与本地、Decision 共用的搜索工具。
+"""延迟工具发现与本地、Decision 共用的搜索工具。"""
 
-提供 deferred 工具的 BM25 本地索引与可选 Decision 选择，共享模型输入和结果契约。
-"""
-
-# region imports
 from __future__ import annotations
 
+import json
 import math
 import re
+from collections import defaultdict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ..exceptions import IrisToolValidationError
-from ._discovery_selection import select_with_decision, selection_result
+from ..decision import ChoiceAnswer, ChoiceQuestion, DecisionEvaluator, DecisionRequest
+from ..exceptions import (
+    IrisDecisionError,
+    IrisTemplateError,
+    IrisToolExecutionError,
+    IrisToolValidationError,
+)
+from ..message import TextBlock
+from ..prompts import PromptSnapshot
 from .base import BaseTool, ToolCapability, ToolDefinition, ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
-    from ..decision import DecisionEvaluator
-    from ..prompts import PromptSnapshot
     from .registry import ToolRegistryView
 
-# endregion
-
-# ==========================================
-#                 Constants
-# ==========================================
-# region constants
 _BM25_K1 = 1.5
 _BM25_B = 0.75
 _CJK_SINGLE_WEIGHT = 0.2
 _SUBSTRING_MATCH_WEIGHT = 0.03
 _QUERY_COVERAGE_WEIGHT = 0.35
-_FIELD_WEIGHTS: dict[str, float] = {
-    "name": 3.0,
-    "tags": 2.0,
-    "group": 1.5,
-    "description": 1.0,
-}
-# endregion
 
+def _token_weights(text: str) -> dict[str, float]:
+    """英文按词，中文保留整词、双字组合和低权重单字。"""
+    weights: dict[str, float] = defaultdict(float)
+    for word in re.findall(r"[0-9a-z]+|[\u4e00-\u9fff]+", text.lower()):
+        if word.isascii() or len(word) > 1:
+            weights[word] += 1.0
+        if not word.isascii():
+            if len(word) > 2:
+                for i in range(len(word) - 1):
+                    weights[word[i : i + 2]] += 1.0
+            for char in word:
+                weights[char] += _CJK_SINGLE_WEIGHT
+    return weights
 
 class ToolSearchInput(BaseModel):
     """本地与 Decision 工具发现共用的模型可见输入。"""
@@ -56,144 +59,83 @@ class ToolSearchInput(BaseModel):
         """返回去重后的组集合；空集合表示不允许任何组。"""
         return None if self.include_groups is None else set(self.include_groups)
 
-
 class DeferredToolIndex:
-    """为 deferred 工具提供 BM25-like 本地搜索索引。
+    """为 deferred 工具提供 BM25-like 本地搜索索引。"""
 
-    在不进行昂贵语义检索的情况下，基于本地工具元数据实现较高召回率和准确率的匹配排序。
-    """
-
-    # ==========================================
-    #               Attribute Initialization
-    # ==========================================
-    # region
     def __init__(self) -> None:
         """初始化空索引。"""
-        self._documents: list[
-            tuple[ToolDefinition, dict[str, float], float, str]
-        ] = []  # (definition, weighted_terms, weighted_document_length, haystack)
+        self._documents: list[tuple[ToolDefinition, dict[str, float], float, str]] = []
 
-    # endregion
-
-    # ==========================================
-    #               Index Management
-    # ==========================================
-    # region
     def build(self, tools: Iterable[BaseTool]) -> None:
-        """用工具集合重建索引。
-
-        Args:
-            tools (Iterable[BaseTool]): 注册表中的工具对象集合。
-        """
-        self._documents = []
+        """按字段加权，同时保留用于子串匹配的原文。"""
+        self._documents.clear()
         for tool in tools:
-            definition = tool.definition
-            if not definition.deferred:
+            spec = tool.definition
+            if not spec.deferred:
                 continue
-            weighted_terms = _weighted_terms(definition)
-            document_length = sum(weighted_terms.values())
-            if document_length > 0:
-                self._documents.append(
-                    (
-                        definition,
-                        weighted_terms,
-                        document_length,
-                        _search_text(definition),
-                    )
-                )
+            tags = " ".join(map(str, spec.metadata.get("tags", [])))
+            fields = ((spec.name, 3.0), (spec.description, 1.0), (spec.group, 1.5), (tags, 2.0))
+            terms: dict[str, float] = defaultdict(float)
+            for text, weight in fields:
+                for token, count in _token_weights(text).items():
+                    terms[token] += weight * count
+            if terms:
+                text = " ".join(value for value, _ in fields).lower()
+                self._documents.append((spec, terms, sum(terms.values()), text))
 
-    # endregion
-
-    # ==========================================
-    #               Search Methods
-    # ==========================================
-    # region
     def search(
-        self,
-        query: str,
-        *,
-        include_groups: set[str] | None = None,
-        limit: int = 10,
-        allowed_names: set[str] | None = None,
+        self, query: str, *, include_groups: set[str] | None = None,
+        limit: int = 10, allowed_names: set[str] | None = None,
     ) -> list[ToolDefinition]:
-        """用 BM25-like 相关性搜索 deferred 工具。
-
-        算法基于本地工具元数据进行评分排序。使用了 BM25 的 IDF、词频饱和与文档长度归一化，
-        避免长描述不成比例地抬高排名。
-
-        Args:
-            query (str): 非空搜索词。
-            include_groups (set[str] | None): 可选的筛选组集合，仅在给定的组中搜索。
-            limit (int): 最大返回的工具数量。
-            allowed_names (set[str] | None): 静态 base view 允许的 canonical 名称。
-
-        Returns:
-            list[ToolDefinition]: 按相关性从高到低排序后的候选工具定义列表。
-
-        Raises:
-            IrisToolValidationError: 当查询为空时抛出；无有效关键词返回空结果。
-        """
-        # --- 1. 验证查询语句并筛选文档 ---
-        normalized_query, query_terms = _validated_query(query)
-        if not query_terms:
-            return []
-        filtered_docs = [
-            doc
-            for doc in self._documents
+        """用 BM25-like 相关性搜索 deferred 工具。"""
+        query = query.strip().lower()
+        if not query:
+            raise IrisToolValidationError("tool_search query 不能为空")
+        terms = _token_weights(query)
+        docs = [
+            doc for doc in self._documents
             if (include_groups is None or doc[0].group in include_groups)
             and (allowed_names is None or doc[0].name in allowed_names)
         ]
-
-        if not filtered_docs:
+        if not terms or not docs:
             return []
 
-        # --- 2. 计算平均长度与文档频率 ---
-        document_count = len(filtered_docs)
-        average_length = sum(doc[2] for doc in filtered_docs) / document_count
-        document_frequencies = {
-            term: sum(1 for doc in filtered_docs if term in doc[1]) for term in query_terms
-        }
-
-        # --- 3. 对所有筛选后的文档进行评分 ---
+        # IDF 和主要查询词只依赖本次候选集，所有工具共用。
+        average = sum(doc[2] for doc in docs) / len(docs)
+        idf = {}
+        for term in terms:
+            count = sum(term in doc[1] for doc in docs)
+            idf[term] = math.log(1 + (len(docs) - count + 0.5) / (count + 0.5))
+        primary = [term for term, weight in terms.items() if weight >= 1.0]
         scored: list[tuple[float, ToolDefinition]] = []
-        for definition, weighted_terms, document_length, haystack in filtered_docs:
-            score = _bm25_score(
-                query_terms,
-                weighted_terms,
-                document_length=document_length,
-                average_length=average_length,
-                document_count=document_count,
-                document_frequencies=document_frequencies,
-            )
-            # 完整子串命中时赋予固定权重补偿。
-            if normalized_query in haystack:
+        for spec, tokens, length, text in docs:
+            norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * (length / average))
+            score = 0.0
+            for term, weight in terms.items():
+                if frequency := tokens.get(term):
+                    saturation = frequency * (_BM25_K1 + 1) / (frequency + norm)
+                    score += idf[term] * saturation * weight
+            if query in text:
                 score += 0.25
-            score += _substring_score(query_terms, haystack)
-            score += _query_coverage_score(query_terms, weighted_terms, haystack)
+            score += sum(_SUBSTRING_MATCH_WEIGHT * w for t, w in terms.items() if t in text)
+            if primary:
+                hits = sum(t in tokens or t in text for t in primary)
+                score += _QUERY_COVERAGE_WEIGHT * (hits / len(primary))
             if score > 0:
-                scored.append((score, definition))
-
-        # --- 4. 排序并返回上限值 ---
+                scored.append((score, spec))
         scored.sort(key=lambda item: (-item[0], item[1].name))
         return [definition for _, definition in scored[:limit]]
 
-    # endregion
-
-
 class ToolSearchTool(BaseTool):
-    """按独立意图发现 deferred 工具，保留 executor 认证的工具身份。"""
+    """按独立意图选择延迟工具。"""
 
     def __init__(
-        self,
-        tool_view: ToolRegistryView,
-        *,
-        decision_client: DecisionEvaluator | None = None,
+        self, tool_view: ToolRegistryView, *, decision_client: DecisionEvaluator | None = None,
         prompt_snapshot: PromptSnapshot | None = None,
     ) -> None:
         """保存静态范围视图，并借用可选的 Decision evaluator。"""
         self.tool_view = tool_view
-        self.decision_client = decision_client
-        self.prompt_snapshot = prompt_snapshot
+        self.decision_client, self.prompt_snapshot = decision_client, prompt_snapshot
         capabilities = {ToolCapability.READ}
         if decision_client is not None:
             capabilities.add(ToolCapability.NETWORK)
@@ -203,21 +145,17 @@ class ToolSearchTool(BaseTool):
                 "按独立搜索意图选择延迟工具，每项至多一个，无匹配返回 null；"
                 "下一请求只有实际加载了完整 schema 的工具才可调用。"
             ),
-            input_schema=ToolSearchInput.model_json_schema(),
-            group="core",
-            capabilities=capabilities,
+            input_schema=ToolSearchInput.model_json_schema(), capabilities=capabilities,
             metadata={
                 "examples": [{"input": {"queries": ["file search"]}}],
-                "tags": ["discovery"],
-                "version": "1.0",
-                "deprecated": False,
-                "deprecation_message": None,
+                "tags": ["discovery"], "version": "1.0",
+                "deprecated": False, "deprecation_message": None,
             },
         )
 
     @property
     def input_model(self) -> type[BaseModel] | None:
-        """返回两个后端共享的输入模型。"""
+        """两种搜索后端共享同一输入模型。"""
         return ToolSearchInput
 
     def validate_input(self, params: dict[str, Any]) -> BaseModel | dict[str, Any]:
@@ -228,215 +166,96 @@ class ToolSearchTool(BaseTool):
             raise IrisToolValidationError("tool_search 参数校验失败", error=str(exc)) from exc
 
     async def arun(
-        self,
-        params: BaseModel | dict[str, Any],
-        context: ToolExecutionContext,
+        self, params: BaseModel | dict[str, Any], context: ToolExecutionContext
     ) -> ToolResult:
         """从本次允许目录选择工具，并投影统一的选择结果。"""
-        del context
-        search_input = cast(ToolSearchInput, params)
-        groups = search_input.normalized_groups()
+        search = cast(ToolSearchInput, params)
+        groups = search.normalized_groups()
         available = self.tool_view.available_tools
-        decision_metadata: dict[str, Any] = {}
-        if self.decision_client is None:
-            selected: list[ToolDefinition | None] = []
-            allowed_names = {tool.name for tool in available}
-            for query in search_input.queries:
-                matches = self.tool_view.registry.search_deferred(
-                    query, include_groups=groups, limit=1, allowed_names=allowed_names
-                )
-                selected.append(matches[0] if matches else None)
-        else:
+        if self.decision_client is not None:
             candidates = [
-                tool.definition
-                for tool in available
-                if tool.definition.deferred and (groups is None or tool.definition.group in groups)
+                t.definition for t in available
+                if t.definition.deferred and (groups is None or t.definition.group in groups)
             ]
-            selected, decision_metadata = await select_with_decision(
-                self.decision_client,
-                search_input.queries,
-                candidates,
-                prompt_snapshot=self.prompt_snapshot,
+            selected, metadata = await _select_with_decision(
+                self.decision_client, search.queries, candidates, self.prompt_snapshot
             )
-        return selection_result(self.name, search_input.queries, selected, decision_metadata)
-
-
-def _validated_query(query: str) -> tuple[str, dict[str, float]]:
-    """拒绝空白查询，返回标准化搜索词和分词权重。"""
-    normalized_query = query.strip().lower()
-    if not normalized_query:
-        raise IrisToolValidationError("tool_search query 不能为空")
-    return normalized_query, _token_weights(normalized_query)
-
-
-def _bm25_score(
-    query_terms: dict[str, float],
-    weighted_terms: dict[str, float],
-    *,
-    document_length: float,
-    average_length: float,
-    document_count: int,
-    document_frequencies: dict[str, int],
-) -> float:
-    """计算单个文档的基础 BM25 相关性分数。
-
-    基于经典的 BM25 公式构建基准分，并做了基础的 +0.5 平滑防止极端惩罚。
-
-    Args:
-        query_terms (dict[str, float]): 查询词及其权重频率。
-        weighted_terms (dict[str, float]): 目标文档自身携带的带权频率分布。
-        document_length (float): 目标文档全长积分。
-        average_length (float): 集合中文档的平均长度。
-        document_count (int): 过滤后文档集合总大小。
-        document_frequencies (dict[str, int]): 各词条含有该词文档的数量映射。
-
-    Returns:
-        float: BM25 评分结果，越高代表相关性越强。
-    """
-    score = 0.0
-    length_factor = 1 - _BM25_B + _BM25_B * (document_length / average_length)
-    for term, query_weight in query_terms.items():
-        term_frequency = weighted_terms.get(term, 0.0)
-        if term_frequency <= 0:
-            continue
-        document_frequency = document_frequencies.get(term, 0)
-        idf = math.log(1 + (document_count - document_frequency + 0.5) / (document_frequency + 0.5))
-        saturation = (term_frequency * (_BM25_K1 + 1)) / (term_frequency + _BM25_K1 * length_factor)
-        score += idf * saturation * query_weight
-    return score
-
-
-def _substring_score(query_terms: dict[str, float], haystack: str) -> float:
-    """为中文等未分词片段提供额外的子串加分策略。
-
-    补偿因为简单的切词逻辑带来的召回黑洞问题。
-
-    Args:
-        query_terms (dict[str, float]): 待搜索词汇词典。
-        haystack (str): 文档被索引的完整文本序列。
-
-    Returns:
-        float: 子串匹配加分累计。
-    """
-    return sum(
-        _SUBSTRING_MATCH_WEIGHT * query_weight
-        for term, query_weight in query_terms.items()
-        if term in haystack
-    )
-
-
-def _query_coverage_score(
-    query_terms: dict[str, float],
-    weighted_terms: dict[str, float],
-    haystack: str,
-) -> float:
-    """按查询词覆盖率给多条件匹配工具加分。
-
-    核心指标：偏好多词匹配完整的文档，而非单词高频出现的文档。
-
-    Args:
-        query_terms (dict[str, float]): 待搜索的词及其权重。
-        weighted_terms (dict[str, float]): 文档包含的带权词。
-        haystack (str): 文档完整文本片段。
-
-    Returns:
-        float: 覆盖度综合加分。
-    """
-    primary_terms = [term for term, weight in query_terms.items() if weight >= 1.0]
-    if not primary_terms:
-        return 0.0
-    matched = sum(1 for term in primary_terms if term in weighted_terms or term in haystack)
-    return _QUERY_COVERAGE_WEIGHT * (matched / len(primary_terms))
-
-
-def _weighted_terms(definition: ToolDefinition) -> dict[str, float]:
-    """按工具元数据的重要度字段比例，展开生成带基础权值的词频表。
-
-    Args:
-        definition (ToolDefinition): 对应的工具结构体。
-
-    Returns:
-        dict[str, float]: 生成含有静态配置权重的分词分布典。
-    """
-    metadata = definition.metadata
-    terms: dict[str, float] = {}
-    _add_weighted_tokens(terms, definition.name, _FIELD_WEIGHTS["name"])
-    _add_weighted_tokens(terms, definition.description, _FIELD_WEIGHTS["description"])
-    _add_weighted_tokens(terms, definition.group, _FIELD_WEIGHTS["group"])
-    _add_weighted_tokens(
-        terms,
-        " ".join(str(tag) for tag in metadata.get("tags", [])),
-        _FIELD_WEIGHTS["tags"],
-    )
-    return terms
-
-
-def _add_weighted_tokens(terms: dict[str, float], text: str, weight: float) -> None:
-    """把原始文本执行分词并叠加特定字段常量比重后放入主词频表中。
-
-    Args:
-        terms (dict[str, float]): 需要被累加的主集合。
-        text (str): 片段文案内容。
-        weight (float): 提取字段的常识权重。
-    """
-    for token, token_weight in _token_weights(text).items():
-        terms[token] = terms.get(token, 0.0) + weight * token_weight
-
-
-def _token_weights(text: str) -> dict[str, float]:
-    """将搜索原文通过规则解析生成附带初步分词权重的字典。
-
-    Args:
-        text (str): 候选原始搜索条件。
-
-    Returns:
-        dict[str, float]: 拆解带原始分布权重的映射。
-    """
-    normalized = text.replace("_", " ").replace("-", " ").lower()
-    weights: dict[str, float] = {}
-    for token in re.findall(r"[0-9a-z]+|[\u4e00-\u9fff]+", normalized):
-        if _is_cjk_token(token):
-            _add_cjk_token_weights(weights, token)
         else:
-            weights[token] = weights.get(token, 0.0) + 1.0
-    return weights
+            names = {tool.name for tool in available}
+            selected, metadata = [], {}
+            for query in search.queries:
+                hits = self.tool_view.registry.search_deferred(
+                    query, include_groups=groups, allowed_names=names, limit=1
+                )
+                selected.append(hits[0] if hits else None)
+        return _selection_result(self.name, search.queries, selected, metadata)
+
+async def _select_with_decision(
+    evaluator: DecisionEvaluator, queries: list[str], candidates: list[ToolDefinition],
+    prompt_snapshot: PromptSnapshot | None,
+) -> tuple[list[ToolDefinition | None], dict[str, Any]]:
+    """按意图一次提问，按题号映射回答。"""
+    if not candidates:
+        return [None] * len(queries), {}
+    if prompt_snapshot is None:
+        raise IrisToolExecutionError("Decision 工具发现需要项目 prompt 快照")
+    try:
+        instructions = [
+            prompt_snapshot.render("tool_discovery_instruction", {"query_index": i}).strip()
+            for i in range(len(queries))
+        ]
+    except IrisTemplateError as exc:
+        raise IrisToolExecutionError("工具发现指令模板渲染失败", **exc.context) from exc
+    candidate_map = {f"c{i}": definition for i, definition in enumerate(candidates)}
+    options: dict[str, str | None] = dict.fromkeys(candidate_map)
+    options["none"] = "No available tool matches this query."
+    request = DecisionRequest.model_construct(
+        state={
+            "queries": queries,
+            "tools": {
+                key: {"name": definition.name, "description": definition.description}
+                for key, definition in candidate_map.items()
+            },
+        },
+        questions={
+            f"q{i}": ChoiceQuestion.model_construct(instructions=text, options=options)
+            for i, text in enumerate(instructions)
+        },
+    )
+    try:
+        response = await evaluator.evaluate(request)
+    except IrisDecisionError as exc:
+        raise IrisToolExecutionError("工具发现 Decision 调用失败", error=str(exc)) from exc
+    choices = (cast(ChoiceAnswer, response.answers[f"q{i}"]).choice for i in range(len(queries)))
+    selected = [None if key == "none" else candidate_map[key] for key in choices]
+    return selected, {
+        "feature": "tools.discovery", "provider": response.provider, "model": response.model,
+        "question_count": len(queries),
+        "input_tokens": response.usage.input_tokens,
+        "output_tokens": response.usage.output_tokens,
+    }
 
 
-def _add_cjk_token_weights(weights: dict[str, float], token: str) -> None:
-    """为 CJK 文本提取多维度变种（即支持整词、基于双字的 bigram 重组），兼顾不同的长短词命案。
-
-    Args:
-        weights (dict[str, float]): 输出聚合结果用的字典。
-        token (str): 保证纯中文字符的片段。
-    """
-    if len(token) == 1:
-        weights[token] = weights.get(token, 0.0) + _CJK_SINGLE_WEIGHT
-        return
-    weights[token] = weights.get(token, 0.0) + 1.0
-    if len(token) > 2:
-        for index in range(len(token) - 1):
-            bigram = token[index : index + 2]
-            weights[bigram] = weights.get(bigram, 0.0) + 1.0
-
-    # 对单独拆字作额外的弱召回容错。
-    for char in token:
-        weights[char] = weights.get(char, 0.0) + _CJK_SINGLE_WEIGHT
-
-
-def _is_cjk_token(token: str) -> bool:
-    """判断 token 是否为纯 CJK (中文字符) 文本。"""
-    return all("\u4e00" <= char <= "\u9fff" for char in token)
-
-
-def _search_text(definition: ToolDefinition) -> str:
-    """聚合出完整代表工具本身的大文本序列，作为硬匹配靶本。
-
-    Args:
-        definition (ToolDefinition): 对应的工具定义结构对象。
-
-    Returns:
-        str: 拼接并转换为全小写的拼接长串结果。
-    """
-    metadata = definition.metadata
-    tags = " ".join(str(tag) for tag in metadata.get("tags", []))
-    return f"{definition.name} {definition.description} {definition.group} {tags}".lower()
+def _selection_result(
+    tool_name: str, queries: list[str], selected: list[ToolDefinition | None],
+    decision_metadata: dict[str, Any],
+) -> ToolResult:
+    """保留逐意图结果，摘要和披露按首次命中顺序去重。"""
+    unique = {definition.name: definition for definition in selected if definition is not None}
+    data = {
+        "selections": [
+            {"query": query, "tool": definition.name if definition is not None else None}
+            for query, definition in zip(queries, selected, strict=True)
+        ],
+        "tools": [
+            {"name": spec.name, "description": spec.description[:240], "group": spec.group}
+            for spec in unique.values()
+        ],
+    }
+    metadata: dict[str, Any] = {"context_revealed_tools": list(unique)}
+    if decision_metadata:
+        metadata["decision"] = decision_metadata
+    return ToolResult(
+        tool_use_id="", tool_name=tool_name, data=data, metadata=metadata,
+        content=[TextBlock(text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))],
+    )
