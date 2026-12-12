@@ -1,4 +1,4 @@
-"""Lifecycle SQLite v11 schema 与 session history 的持久化契约测试。"""
+"""Lifecycle SQLite v13 schema 与 session history 的持久化契约测试。"""
 
 from __future__ import annotations
 
@@ -36,28 +36,8 @@ _TABLES = {
     "sessions",
 }
 _COLUMNS = {
-    "goals": [
-        "goal_id",
-        "session_id",
-        "revision",
-        "objective",
-        "status",
-        "reason_json",
-        "max_rounds",
-        "rounds_started",
-        "run_options_json",
-        "created_at",
-        "updated_at",
-        "is_current",
-    ],
-    "goal_runs": [
-        "run_id",
-        "goal_id",
-        "round_no",
-        "admission_revision",
-        "settled_at",
-        "applied_report_call_id",
-    ],
+    "goals": ["goal_id", "session_id", "revision", "is_current", "payload_json"],
+    "goal_runs": ["run_id", "goal_id", "round_no", "settled_at", "payload_json"],
     "subagent_run_links": [
         "parent_run_id",
         "parent_tool_call_id",
@@ -77,101 +57,20 @@ _COLUMNS = {
         "last_ordinary_user_index",
     ],
     "session_messages": ["session_id", "ordinal", "message_json"],
-    "agent_runs": [
-        "run_id",
-        "session_id",
-        "agent_id",
-        "phase",
-        "stop_reason",
-        "request_json",
-        "options_json",
-        "session_revision",
-        "run_revision",
-        "current_activation_id",
-        "pending_interaction_id",
-        "cancellation_requested_at",
-        "cancellation_reason",
-        "usage_json",
-        "assistant_message_json",
-        "error_json",
-        "checkpoint_sequence",
-        "last_event_sequence",
-        "created_at",
-        "started_at",
-        "updated_at",
-        "finished_at",
-        "terminal_session_message_count",
-        "initial_session_message_count",
-        "terminal_compaction_json",
-    ],
+    "agent_runs": ["run_id", "session_id", "phase", "run_revision", "created_at", "payload_json"],
     "session_run_lanes": ["session_id", "run_id", "revision", "acquired_at"],
-    "run_activations": [
-        "activation_id",
-        "run_id",
-        "ordinal",
-        "kind",
-        "status",
-        "outcome",
-        "started_at",
-        "ended_at",
-    ],
-    "run_checkpoints": [
-        "run_id",
-        "sequence",
-        "activation_id",
-        "checkpoint_version",
-        "cursor_json",
-        "session_revision",
-        "model_steps_reserved",
-        "model_steps_committed",
-        "resumability",
-        "updated_at",
-    ],
+    "run_activations": ["activation_id", "run_id", "ordinal", "status", "payload_json"],
+    "run_checkpoints": ["run_id", "sequence", "payload_json"],
     "run_tool_calls": [
         "run_id",
         "tool_call_id",
         "step_index",
         "ordinal",
-        "tool_name",
-        "arguments_json",
-        "fingerprint",
-        "interaction_id",
-        "phase",
-        "claim_activation_id",
-        "result_json",
         "version",
-        "prepared_at",
-        "updated_at",
-        "claimed_at",
-        "committed_at",
-    ],
-    "run_interactions": [
-        "interaction_id",
-        "run_id",
-        "session_id",
-        "step_index",
-        "tool_call_id",
-        "status",
-        "request_json",
-        "response_json",
-        "version",
-        "expires_at",
-        "created_at",
-        "resolved_at",
-        "closed_at",
-        "close_reason",
-    ],
-    "run_events": [
-        "run_id",
-        "sequence",
-        "session_id",
-        "kind",
-        "occurred_at",
-        "activation_id",
-        "step_index",
-        "correlation_id",
         "payload_json",
     ],
+    "run_interactions": ["interaction_id", "run_id", "status", "version", "payload_json"],
+    "run_events": ["run_id", "sequence", "payload_json"],
 }
 _NOW = "2026-01-02T03:04:00+00:00"
 
@@ -180,7 +79,7 @@ def _message_json(text: str = "hello") -> str:
     return json.dumps(Msg.user(text).model_dump(mode="json"), ensure_ascii=False)
 
 
-def test_empty_database_creates_exact_v12_schema_and_reopens(tmp_path: Path) -> None:
+def test_empty_database_creates_exact_v13_schema_and_reopens(tmp_path: Path) -> None:
     path = tmp_path / "lifecycle.db"
     path.touch()
 
@@ -211,6 +110,27 @@ def test_empty_database_creates_exact_v12_schema_and_reopens(tmp_path: Path) -> 
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
         }
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        for table in (
+            "run_activations",
+            "run_checkpoints",
+            "run_tool_calls",
+            "run_interactions",
+            "run_events",
+        ):
+            assert [
+                row[2:5] for row in connection.execute(f"PRAGMA foreign_key_list({table})")
+            ] == [("agent_runs", "run_id", "run_id")]
+        for name, clause in {
+            "one_current_goal_per_session": "ON goals(session_id) WHERE is_current = 1",
+            "one_open_interaction_per_run": (
+                "ON run_interactions(run_id) WHERE status IN ('pending', 'resolved')"
+            ),
+        }.items():
+            sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ?", (name,)
+            ).fetchone()[0]
+            assert " ".join(sql.split()) == f"CREATE UNIQUE INDEX {name} {clause}"
         message_fks = connection.execute("PRAGMA foreign_key_list(session_messages)").fetchall()
         session_fks = connection.execute("PRAGMA foreign_key_list(sessions)").fetchall()
         link_fks = connection.execute("PRAGMA foreign_key_list(subagent_run_links)").fetchall()
@@ -227,7 +147,7 @@ def test_empty_database_creates_exact_v12_schema_and_reopens(tmp_path: Path) -> 
         "one_current_goal_per_session",
     }
     assert triggers == set()
-    assert identity == [("agent_lifecycle", 12)]
+    assert identity == [("agent_lifecycle", 13)]
     assert columns == _COLUMNS
     assert [(row[2], row[3], row[4]) for row in message_fks] == [
         ("sessions", "session_id", "session_id")
@@ -254,25 +174,10 @@ def test_empty_database_creates_exact_v12_schema_and_reopens(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    "kind",
-    [
-        "legacy",
-        "v3",
-        "v4",
-        "v5",
-        "v6",
-        "v7",
-        "v8",
-        "v9",
-        "v10",
-        "extra",
-        "missing",
-        "unknown_version",
-    ],
+    "kind", ["legacy", *(f"v{i}" for i in range(1, 13)), "extra", "missing", "unknown_version"]
 )
 def test_incompatible_database_is_rejected_without_changing_bytes(
-    tmp_path: Path,
-    kind: str,
+    tmp_path: Path, kind: str
 ) -> None:
     path = tmp_path / f"{kind}.db"
     if kind == "legacy":
@@ -294,29 +199,17 @@ def test_incompatible_database_is_rejected_without_changing_bytes(
                 connection.execute("CREATE TABLE unexpected (value TEXT)")
             elif kind == "missing":
                 connection.execute("DROP TABLE run_events")
-            elif kind == "v3":
-                connection.execute("DROP TABLE subagent_run_links")
-                connection.execute("UPDATE lifecycle_schema SET version = 3")
-            elif kind == "v4":
-                connection.execute("UPDATE lifecycle_schema SET version = 4")
-            elif kind == "v5":
-                connection.execute("UPDATE lifecycle_schema SET version = 5")
-            elif kind == "v6":
-                connection.execute("UPDATE lifecycle_schema SET version = 6")
-            elif kind == "v7":
-                connection.execute("UPDATE lifecycle_schema SET version = 7")
-            elif kind == "v8":
-                connection.execute("UPDATE lifecycle_schema SET version = 8")
-            elif kind == "v9":
-                connection.execute("ALTER TABLE sessions DROP COLUMN tool_discovery_json")
-                connection.execute("ALTER TABLE sessions DROP COLUMN last_ordinary_user_index")
-                connection.execute("UPDATE lifecycle_schema SET version = 9")
-            elif kind == "v10":
-                connection.execute("DROP TABLE goal_runs")
-                connection.execute("DROP TABLE goals")
-                connection.execute("UPDATE lifecycle_schema SET version = 10")
             else:
-                connection.execute("UPDATE lifecycle_schema SET version = 99")
+                if kind == "v3":
+                    connection.execute("DROP TABLE subagent_run_links")
+                elif kind == "v9":
+                    connection.execute("ALTER TABLE sessions DROP COLUMN tool_discovery_json")
+                    connection.execute("ALTER TABLE sessions DROP COLUMN last_ordinary_user_index")
+                elif kind == "v10":
+                    connection.execute("DROP TABLE goal_runs")
+                    connection.execute("DROP TABLE goals")
+                version = 99 if kind == "unknown_version" else int(kind[1:])
+                connection.execute("UPDATE lifecycle_schema SET version = ?", (version,))
     before = path.read_bytes()
 
     with pytest.raises(IrisLifecycleSchemaError):
@@ -363,18 +256,12 @@ def test_corrupt_session_messages_are_mapped_to_persistence_error(
     assert captured.value.context["path"] == str(path)
 
 
-@pytest.mark.parametrize("ignore_checks", [False, True], ids=["sql-check", "row-load"])
-@pytest.mark.parametrize(
-    ("phase", "count"),
-    [("active", 0), ("terminal", None), ("terminal", -1)],
-)
-def test_terminal_cutoff_constraints_apply_to_sql_and_loaded_rows(
-    tmp_path: Path,
-    phase: str,
-    count: int | None,
-    ignore_checks: bool,
+@pytest.mark.parametrize("operation", ["load_run", "load_run_control"])
+@pytest.mark.parametrize(("phase", "count"), [("active", 0), ("terminal", None), ("terminal", -1)])
+def test_terminal_cutoff_is_validated_on_payload_read(
+    tmp_path: Path, phase: str, count: int | None, operation: str
 ) -> None:
-    """SQL 约束和原始行解析都拒绝与运行阶段不符的消息截点。"""
+    """完整记录和控制投影都拒绝与运行阶段不符的消息截点。"""
     store = SQLiteStore(tmp_path / "cutoff.db")
     command = _create_command()
     created = store.create_run(command)
@@ -389,21 +276,35 @@ def test_terminal_cutoff_constraints_apply_to_sql_and_loaded_rows(
             )
         )
     with sqlite3.connect(store.path) as connection:
-        statement = (
-            "UPDATE agent_runs SET terminal_session_message_count = ? WHERE run_id = 'run-1'"
+        connection.execute(
+            "UPDATE agent_runs SET payload_json = json_set(payload_json, "
+            "'$.terminal_session_message_count', ?) WHERE run_id = 'run-1'",
+            (count,),
         )
-        if ignore_checks:
-            connection.execute("PRAGMA ignore_check_constraints = ON")
-            connection.execute(statement, (count,))
-        else:
-            with pytest.raises(sqlite3.IntegrityError):
-                connection.execute(statement, (count,))
-            return
-
     reopened = SQLiteStore(store.path)
     with pytest.raises(IrisRunPersistenceError) as captured:
-        reopened.load_run("run-1")
-    assert captured.value.context["operation"] == "load_run"
+        getattr(reopened, operation)("run-1")
+    assert captured.value.context["operation"] == operation
+
+
+@pytest.mark.parametrize(
+    ("table", "operation"),
+    [
+        ("agent_runs", "load_run"),
+        ("run_checkpoints", "load_checkpoint"),
+        ("run_events", "list_events"),
+        ("run_tool_calls", "list_tool_calls"),
+    ],
+)
+def test_corrupt_payload_is_persistence_error(tmp_path: Path, table: str, operation: str) -> None:
+    store = SQLiteStore(tmp_path / "payload.db")
+    _prepare_tool_batch(store)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(f"UPDATE {table} SET payload_json = 'invalid'")
+    with pytest.raises(IrisRunPersistenceError) as captured:
+        getattr(store, operation)("run-1")
+    assert captured.value.context["operation"] == operation
+    assert captured.value.context["path"] == str(store.path)
 
 
 def test_session_lineage_survives_message_append_and_reopen(tmp_path: Path) -> None:
@@ -543,3 +444,31 @@ def test_invalid_context_window_row_is_a_persistence_error(
         )
     with pytest.raises(IrisRunPersistenceError):
         SQLiteStore(store.path).load_session("main")
+
+
+@pytest.mark.parametrize("column", ["run_revision", "phase", "session_id"])
+def test_run_index_must_match_payload(tmp_path: Path, column: str) -> None:
+    store = SQLiteStore(tmp_path / "identity.db")
+    store.create_run(_create_command())
+    value = {"run_revision": 2, "phase": "terminal", "session_id": "other"}[column]
+    with sqlite3.connect(store.path) as db:
+        db.execute(f"UPDATE agent_runs SET {column} = ?", (value,))
+    with pytest.raises(IrisRunPersistenceError) as error:
+        store.load_run_control("run-1")
+    assert error.value.context["operation"] == "load_run_control"
+
+
+def test_non_finite_message_timestamp_is_rejected(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "invalid-number.db")
+    _complete_history_turn(store, run_id="run", session_id="main")
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE session_messages SET message_json = ? WHERE ordinal = 1",
+                   (_message_json("NaN 和 Infinity 是文本"),))
+    assert store.load_session("main").messages[0].text == "NaN 和 Infinity 是文本"
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "UPDATE session_messages SET message_json = ? WHERE ordinal = 1",
+            ('{"role":"user","timestamp":NaN}',),
+        )
+    with pytest.raises(IrisRunPersistenceError):
+        store.load_session("main")

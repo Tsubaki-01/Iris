@@ -289,9 +289,15 @@ async def test_v4_cursor_missing_reminder_field_is_rejected_only_by_runtime_reco
         await first.aclose()
 
     with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM run_checkpoints WHERE run_id = ?",
+            ("missing-field",),
+        ).fetchone()
+        raw = json.loads(row[0])
+        raw["engine_cursor"] = payload
         connection.execute(
-            "UPDATE run_checkpoints SET cursor_json = ? WHERE run_id = ?",
-            (json.dumps(payload), "missing-field"),
+            "UPDATE run_checkpoints SET payload_json = ? WHERE run_id = ?",
+            (json.dumps(raw), "missing-field"),
         )
     reopened = SQLiteStore(database)
     assert reopened.load_checkpoint("missing-field").engine_cursor == payload

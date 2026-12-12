@@ -86,8 +86,8 @@ def test_idle_todo_rereads_three_states_and_manual_edits(tmp_path: Path) -> None
     )
     assert all(str(path) in text for text in output[:5])
     assert any("/todo" in text and "待办" in text for text in output)
-    assert provider.requests == [] and store._runs == {}
-    assert store._sessions == {}
+    assert provider.requests == [] and store.list_runs("cli").items == ()
+    assert store.list_sessions().items == ()
     assert not path.exists() and errors == []
 
 
@@ -122,7 +122,7 @@ def test_todo_errors_and_argument_usage_leave_chat_available(tmp_path: Path, fai
     assert output.count("用法：/todo") == 2
     assert any("未知命令" in text for text in output)
     assert any("可用命令" in text for text in output)
-    assert provider.requests == [] and store._runs == {}
+    assert provider.requests == [] and store.list_runs("cli").items == ()
 
 
 @pytest.mark.parametrize("goal", [False, True])
@@ -193,7 +193,7 @@ def test_active_todo_does_not_steer_or_take_over_lane(tmp_path: Path, goal: bool
         )
         == 0
     )
-    assert len(provider.requests) == 1 and len(store._runs) == 1
+    assert len(provider.requests) == 1 and len(store.list_runs("cli").items) == 1
     assert all("/todo" not in message.text for message in store.load_session("cli").messages)
     assert errors == []
 
@@ -288,7 +288,7 @@ def test_todo_preserves_waiting_interaction_until_actual_answer(
         )
         == 0
     )
-    assert len(provider.requests) == 2 and len(store._runs) == 1
+    assert len(provider.requests) == 2 and len(store.list_runs("cli").items) == 1
     assert runner.get_run(run_id).stop_reason is RunStopReason.COMPLETED
     resolved = store.load_interaction(interaction_id)
     assert resolved.response == (

@@ -241,10 +241,10 @@ def test_memory_admission_build_failure_publishes_nothing(monkeypatch: pytest.Mo
     store = InMemoryLifecycleStore()
     goal = store.create_goal(create_command())
 
-    def fail_create(command: object) -> None:
+    def fail_create(connection: object, command: object) -> None:
         raise RuntimeError("候选构造失败")
 
-    monkeypatch.setattr(store, "_prepare_create_run", fail_create)
+    monkeypatch.setattr(store, "_create_run", fail_create)
     with pytest.raises(RuntimeError, match="候选构造失败"):
         store.admit_goal_run(
             AdmitGoalRun(

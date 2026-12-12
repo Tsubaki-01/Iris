@@ -38,14 +38,7 @@ _REQUEST_OPTION_ADAPTERS = {
 }
 
 RunErrorSource = Literal[
-    "config",
-    "context",
-    "provider",
-    "tool",
-    "memory",
-    "session",
-    "runtime",
-    "lifecycle",
+    "config", "context", "provider", "tool", "memory", "session", "runtime", "lifecycle",
     "persistence",
 ]
 
@@ -156,6 +149,13 @@ def validate_json_safe(value: Any, field_name: str) -> Any:
     return value
 
 
+def _json_object(value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+    return validate_json_safe(value, field_name=str(info.field_name))
+
+
+_JsonObject = Annotated[dict[str, Any], AfterValidator(_json_object)]
+
+
 def _trim_required(value: str, *, field_name: str) -> str:
     normalized = value.strip()
     if not normalized:
@@ -179,40 +179,14 @@ def normalize_run_input(value: str | list[DataBlock]) -> str | list[DataBlock]:
     return value
 
 
-def _required_aware_utc(value: datetime, *, field_name: str) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{field_name} 必须包含时区")
+def _aware_utc(value: datetime, info: ValidationInfo) -> datetime:
+    if value.utcoffset() is None:
+        raise ValueError(f"{info.field_name} 必须包含时区")
     return value.astimezone(UTC)
 
 
-def _aware_utc(value: datetime | None, *, field_name: str) -> datetime | None:
-    return None if value is None else _required_aware_utc(value, field_name=field_name)
-
-
-def _validate_phase_facts(
-    *,
-    phase: RunPhase,
-    stop_reason: RunStopReason | None,
-    current_activation_id: str | None,
-    pending_interaction_id: str | None,
-    finished_at: datetime | None,
-) -> None:
-    if phase is RunPhase.ACTIVE:
-        if stop_reason is not None or current_activation_id is None or finished_at is not None:
-            raise ValueError("active run 的 phase facts 不一致")
-        if pending_interaction_id is not None:
-            raise ValueError("active run 不能包含 pending interaction")
-        return
-    if phase is RunPhase.WAITING:
-        if stop_reason is not None or current_activation_id is not None or finished_at is not None:
-            raise ValueError("waiting run 的 phase facts 不一致")
-        if pending_interaction_id is None:
-            raise ValueError("waiting run 必须包含 pending interaction")
-        return
-    if stop_reason is None or finished_at is None:
-        raise ValueError("terminal run 必须包含 stop reason 与 finished time")
-    if current_activation_id is not None or pending_interaction_id is not None:
-        raise ValueError("terminal run 不能保留 activation 或 interaction")
+_AwareUTC = Annotated[datetime, AfterValidator(_aware_utc)]
+_OptionalAwareUTC = _AwareUTC | None
 
 
 class _FrozenModel(BaseModel):
@@ -234,13 +208,8 @@ class RunLimits(_FrozenModel):
     """一次 logical run 的固定预算与截止约束。"""
 
     max_model_steps: int = Field(default=20, gt=0)
-    deadline_at: datetime | None = None
+    deadline_at: _OptionalAwareUTC = None
     interaction_timeout_seconds: float | None = Field(default=None, gt=0)
-
-    @field_validator("deadline_at")
-    @classmethod
-    def _validate_deadline(cls, value: datetime | None) -> datetime | None:
-        return _aware_utc(value, field_name="deadline_at")
 
 
 class AgentRunRequest(_FrozenModel):
@@ -249,17 +218,12 @@ class AgentRunRequest(_FrozenModel):
     input: str | list[DataBlock]
     session_id: _RequiredText = "default"
     run_id: _RequiredText | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: _JsonObject = Field(default_factory=dict)
 
     @field_validator("input")
     @classmethod
     def _validate_input(cls, value: str | list[DataBlock]) -> str | list[DataBlock]:
         return normalize_run_input(value)
-
-    @field_validator("metadata")
-    @classmethod
-    def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return validate_json_safe(value, field_name="metadata")
 
 
 class RuntimeExecutionOptions(_FrozenModel):
@@ -365,16 +329,11 @@ class RunErrorInfo(_FrozenModel):
     code: _RequiredText
     message: _RequiredText
     source: RunErrorSource
-    details: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("details")
-    @classmethod
-    def _validate_details(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return validate_json_safe(value, field_name="details")
+    details: _JsonObject = Field(default_factory=dict)
 
 
-class RunSnapshot(_FrozenModel):
-    """调用方可观察的 logical run 不可变快照。"""
+class _RunFacts(_FrozenModel):
+    """持久记录与公开快照共有的运行事实。"""
 
     run_id: _RequiredText
     session_id: _RequiredText
@@ -384,41 +343,38 @@ class RunSnapshot(_FrozenModel):
     revision: int = Field(ge=1)
     current_activation_id: _RequiredText | None = None
     pending_interaction_id: _RequiredText | None = None
-    cancellation_requested_at: datetime | None = None
+    cancellation_requested_at: _OptionalAwareUTC = None
     cancellation_reason: _RequiredText | None = None
-    limits: RunLimits
-    usage: RunUsage
     checkpoint_sequence: int = Field(ge=0)
     last_event_sequence: int = Field(ge=1)
-    created_at: datetime
-    started_at: datetime
-    updated_at: datetime
-    finished_at: datetime | None = None
+    created_at: _AwareUTC
+    started_at: _AwareUTC
+    updated_at: _AwareUTC
+    finished_at: _OptionalAwareUTC = None
 
-    @field_validator(
-        "cancellation_requested_at",
-        "created_at",
-        "started_at",
-        "updated_at",
-        "finished_at",
-    )
-    @classmethod
-    def _validate_times(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
-        return _aware_utc(value, field_name=str(info.field_name))
+    def _check_state(self, limits: RunLimits, usage: RunUsage) -> None:
+        terminal = self.phase is RunPhase.TERMINAL
+        if (self.stop_reason is not None) != terminal or (self.finished_at is not None) != terminal:
+            raise ValueError("仅终态运行必须同时包含 stop reason 和 finished time")
+        if (self.current_activation_id is not None) != (self.phase is RunPhase.ACTIVE):
+            raise ValueError("active phase 与 current activation 必须同时存在")
+        if (self.pending_interaction_id is not None) != (self.phase is RunPhase.WAITING):
+            raise ValueError("waiting phase 与 pending interaction 必须同时存在")
+        if (self.cancellation_requested_at is None) != (self.cancellation_reason is None):
+            raise ValueError("cancellation time 与 reason 必须同时存在")
+        if usage.model_steps_reserved > limits.max_model_steps:
+            raise ValueError("run usage 不能超过固定 model-step 预算")
+
+
+class RunSnapshot(_RunFacts):
+    """调用方可观察的 logical run 不可变快照。"""
+
+    limits: RunLimits
+    usage: RunUsage
 
     @model_validator(mode="after")
     def _validate_state(self) -> RunSnapshot:
-        _validate_phase_facts(
-            phase=self.phase,
-            stop_reason=self.stop_reason,
-            current_activation_id=self.current_activation_id,
-            pending_interaction_id=self.pending_interaction_id,
-            finished_at=self.finished_at,
-        )
-        if (self.cancellation_requested_at is None) != (self.cancellation_reason is None):
-            raise ValueError("cancellation time 与 reason 必须同时存在")
-        if self.usage.model_steps_reserved > self.limits.max_model_steps:
-            raise ValueError("run usage 不能超过固定 model-step 预算")
+        self._check_state(self.limits, self.usage)
         return self
 
 
@@ -447,11 +403,7 @@ class RunResult(_FrozenModel):
         if self.pending_interaction is not None:
             raise ValueError("terminal result 不能包含 pending interaction")
         if (
-            self.run.stop_reason
-            in {
-                RunStopReason.FAILED,
-                RunStopReason.OUTCOME_UNKNOWN,
-            }
+            self.run.stop_reason in {RunStopReason.FAILED, RunStopReason.OUTCOME_UNKNOWN}
             and self.error is None
         ):
             raise ValueError("failed/outcome_unknown result 必须包含 error")
@@ -460,56 +412,23 @@ class RunResult(_FrozenModel):
         return self
 
 
-class RunRecord(_FrozenModel):
+class RunRecord(_RunFacts):
     """Store 内 logical run aggregate 的权威记录。"""
 
-    run_id: _RequiredText
-    session_id: _RequiredText
-    agent_id: _RequiredText
     request: AgentRunRequest
     options: AgentRunOptions
     initial_session_message_count: int = Field(ge=0)
-    phase: RunPhase
-    stop_reason: RunStopReason | None = None
     terminal_session_message_count: int | None = Field(default=None, ge=0)
     terminal_compaction: SessionCompaction | None = None
-    revision: int = Field(ge=1)
-    current_activation_id: _RequiredText | None = None
-    pending_interaction_id: _RequiredText | None = None
-    cancellation_requested_at: datetime | None = None
-    cancellation_reason: _RequiredText | None = None
     usage: RunUsage = Field(default_factory=RunUsage)
     assistant_message: Msg | None = None
     error: RunErrorInfo | None = None
-    checkpoint_sequence: int = Field(ge=0)
-    last_event_sequence: int = Field(ge=1)
-    created_at: datetime
-    started_at: datetime
-    updated_at: datetime
-    finished_at: datetime | None = None
-
-    @field_validator(
-        "cancellation_requested_at",
-        "created_at",
-        "started_at",
-        "updated_at",
-        "finished_at",
-    )
-    @classmethod
-    def _validate_times(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
-        return _aware_utc(value, field_name=str(info.field_name))
 
     @model_validator(mode="after")
     def _validate_state(self) -> RunRecord:
         if self.request.run_id != self.run_id or self.request.session_id != self.session_id:
             raise ValueError("stored request 必须绑定 record identity")
-        _validate_phase_facts(
-            phase=self.phase,
-            stop_reason=self.stop_reason,
-            current_activation_id=self.current_activation_id,
-            pending_interaction_id=self.pending_interaction_id,
-            finished_at=self.finished_at,
-        )
+        self._check_state(self.options.limits, self.usage)
         if (self.phase is RunPhase.TERMINAL) != (self.terminal_session_message_count is not None):
             raise ValueError("terminal run 必须包含消息截点，非 terminal 必须为空")
         if self.terminal_compaction is not None and (
@@ -517,10 +436,6 @@ class RunRecord(_FrozenModel):
             or self.terminal_compaction.covered_message_count > self.terminal_session_message_count
         ):
             raise ValueError("terminal 摘要覆盖范围不能超过终态消息截点")
-        if (self.cancellation_requested_at is None) != (self.cancellation_reason is None):
-            raise ValueError("cancellation time 与 reason 必须同时存在")
-        if self.usage.model_steps_reserved > self.options.limits.max_model_steps:
-            raise ValueError("run usage 不能超过固定 model-step 预算")
         if self.phase is not RunPhase.TERMINAL and self.checkpoint_sequence < 1:
             raise ValueError("non-terminal run 必须包含 current checkpoint")
         return self
@@ -534,20 +449,10 @@ class RunControlSnapshot(_FrozenModel):
     phase: RunPhase
     revision: int = Field(ge=1)
     current_activation_id: _RequiredText | None
-    cancellation_requested_at: datetime | None
+    cancellation_requested_at: _OptionalAwareUTC
     cancellation_reason: _RequiredText | None
     last_event_sequence: int = Field(ge=1)
-    updated_at: datetime
-
-    @field_validator("cancellation_requested_at")
-    @classmethod
-    def _validate_cancellation_time(cls, value: datetime | None) -> datetime | None:
-        return _aware_utc(value, field_name="cancellation_requested_at")
-
-    @field_validator("updated_at")
-    @classmethod
-    def _validate_updated_at(cls, value: datetime) -> datetime:
-        return _required_aware_utc(value, field_name="updated_at")
+    updated_at: _AwareUTC
 
     @model_validator(mode="after")
     def _validate_control_facts(self) -> RunControlSnapshot:
@@ -602,13 +507,8 @@ class ActivationRecord(_FrozenModel):
     kind: ActivationKind
     status: ActivationStatus
     outcome: ActivationOutcome | None = None
-    started_at: datetime
-    ended_at: datetime | None = None
-
-    @field_validator("started_at", "ended_at")
-    @classmethod
-    def _validate_times(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
-        return _aware_utc(value, field_name=str(info.field_name))
+    started_at: _AwareUTC
+    ended_at: _OptionalAwareUTC = None
 
     @model_validator(mode="after")
     def _validate_status(self) -> ActivationRecord:
@@ -627,16 +527,11 @@ class RunCheckpoint(_FrozenModel):
     run_id: _RequiredText
     sequence: int = Field(ge=1)
     activation_id: _RequiredText
-    engine_cursor: dict[str, Any]
+    engine_cursor: _JsonObject
     session_revision: int = Field(ge=0)
     model_steps_reserved: int = Field(ge=0)
     model_steps_committed: int = Field(ge=0)
     resumability: CheckpointResumability = CheckpointResumability.SAFE
-
-    @field_validator("engine_cursor")
-    @classmethod
-    def _validate_cursor(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return validate_json_safe(value, field_name="engine_cursor")
 
     @model_validator(mode="after")
     def _validate_counters(self) -> RunCheckpoint:
@@ -655,27 +550,17 @@ class RunToolCallRecord(_FrozenModel):
     ordinal: int = Field(ge=1)
     tool_call_id: _RequiredText
     tool_name: _RequiredText
-    arguments: dict[str, Any]
+    arguments: _JsonObject
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     interaction_id: _RequiredText | None = None
     phase: ToolCallPhase
     claim_activation_id: _RequiredText | None = None
     result: ToolResult | None = None
     version: int = Field(ge=1)
-    created_at: datetime
-    updated_at: datetime
-    claimed_at: datetime | None = None
-    committed_at: datetime | None = None
-
-    @field_validator("arguments")
-    @classmethod
-    def _validate_arguments(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return validate_json_safe(value, field_name="arguments")
-
-    @field_validator("created_at", "updated_at", "claimed_at", "committed_at")
-    @classmethod
-    def _validate_times(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
-        return _aware_utc(value, field_name=str(info.field_name))
+    created_at: _AwareUTC
+    updated_at: _AwareUTC
+    claimed_at: _OptionalAwareUTC = None
+    committed_at: _OptionalAwareUTC = None
 
     @model_validator(mode="after")
     def _validate_phase(self) -> RunToolCallRecord:
@@ -685,10 +570,7 @@ class RunToolCallRecord(_FrozenModel):
             if any(
                 value is not None
                 for value in (
-                    self.claim_activation_id,
-                    self.result,
-                    self.claimed_at,
-                    self.committed_at,
+                    self.claim_activation_id, self.result, self.claimed_at, self.committed_at,
                 )
             ):
                 raise ValueError("prepared tool call 包含了后续阶段事实")
@@ -714,51 +596,22 @@ class RunEvent(_FrozenModel):
     session_id: _RequiredText
     sequence: int = Field(ge=1)
     kind: RunEventKind
-    occurred_at: datetime
+    occurred_at: _AwareUTC
     activation_id: _RequiredText | None = None
     step_index: int | None = Field(default=None, ge=0)
     correlation_id: _RequiredText | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("occurred_at")
-    @classmethod
-    def _validate_occurred_at(cls, value: datetime) -> datetime:
-        return _required_aware_utc(value, field_name="occurred_at")
-
-    @field_validator("payload")
-    @classmethod
-    def _validate_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return validate_json_safe(value, field_name="payload")
+    payload: _JsonObject = Field(default_factory=dict)
 
 
 def snapshot_run(record: RunRecord) -> RunSnapshot:
     """从权威 record 生成不可变 public snapshot。"""
     return RunSnapshot.model_construct(
-        run_id=record.run_id,
-        session_id=record.session_id,
-        agent_id=record.agent_id,
-        phase=record.phase,
-        stop_reason=record.stop_reason,
-        revision=record.revision,
-        current_activation_id=record.current_activation_id,
-        pending_interaction_id=record.pending_interaction_id,
-        cancellation_requested_at=record.cancellation_requested_at,
-        cancellation_reason=record.cancellation_reason,
         limits=record.options.limits,
-        usage=record.usage,
-        checkpoint_sequence=record.checkpoint_sequence,
-        last_event_sequence=record.last_event_sequence,
-        created_at=record.created_at,
-        started_at=record.started_at,
-        updated_at=record.updated_at,
-        finished_at=record.finished_at,
+        **{key: getattr(record, key) for key in RunSnapshot.model_fields if key != "limits"},
     )
 
 
-def project_result(
-    record: RunRecord,
-    interaction: HumanInteraction | None = None,
-) -> RunResult:
+def project_result(record: RunRecord, interaction: HumanInteraction | None = None) -> RunResult:
     """从 waiting/terminal record 投影 durable result。
 
     Raises:
@@ -766,49 +619,17 @@ def project_result(
     """
     if record.phase is RunPhase.ACTIVE:
         raise IrisRunStateError("active run 不产生 RunResult", run_id=record.run_id)
-    return RunResult.model_construct(
-        run=snapshot_run(record),
-        assistant_message=record.assistant_message,
-        pending_interaction=interaction,
-        error=record.error,
-    )
+    return RunResult.model_construct(run=snapshot_run(record),
+                                     assistant_message=record.assistant_message,
+                                     pending_interaction=interaction, error=record.error)
 
 
-__all__ = [
-    "ActivationKind",
-    "ActivationOutcome",
-    "ActivationRecord",
-    "ActivationStatus",
-    "AgentRunOptions",
-    "AgentRunRequest",
-    "CheckpointResumability",
-    "MemoryOverviewSource",
-    "RecoveryDisposition",
-    "RunCheckpoint",
-    "RunControlSnapshot",
-    "RunErrorInfo",
-    "RunErrorSource",
-    "RunEvent",
-    "RunEventKind",
-    "RunLimits",
-    "RunPhase",
-    "RunRecord",
-    "RunResult",
-    "RunSnapshot",
-    "RunStopReason",
-    "RunToolCallRecord",
-    "RunUsage",
-    "RuntimeExecutionOptions",
-    "SessionSnapshot",
-    "SessionToolDiscovery",
-    "SessionReadState",
-    "SessionCompaction",
-    "SessionContextWindow",
-    "SessionToolResultProjection",
-    "TokenUsage",
-    "ToolCallPhase",
-    "ToolErrorPolicy",
-    "project_result",
-    "snapshot_run",
-    "validate_json_safe",
-]
+__all__ = ["ActivationKind", "ActivationOutcome", "ActivationRecord", "ActivationStatus",
+           "AgentRunOptions", "AgentRunRequest", "CheckpointResumability", "MemoryOverviewSource",
+           "RecoveryDisposition", "RunCheckpoint", "RunControlSnapshot", "RunErrorInfo",
+           "RunErrorSource", "RunEvent", "RunEventKind", "RunLimits", "RunPhase", "RunRecord",
+           "RunResult", "RunSnapshot", "RunStopReason", "RunToolCallRecord", "RunUsage",
+           "RuntimeExecutionOptions", "SessionSnapshot", "SessionToolDiscovery", "SessionReadState",
+           "SessionCompaction", "SessionContextWindow", "SessionToolResultProjection", "TokenUsage",
+           "ToolCallPhase", "ToolErrorPolicy", "project_result", "snapshot_run",
+           "validate_json_safe"]

@@ -216,19 +216,21 @@ async def test_resume_uses_current_system_configuration(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("column", "value"),
+    ("field", "value"),
     [
-        ("cursor_json", "{}"),
-        ("session_revision", "99"),
-        ("model_steps_reserved", "2"),
-        ("sequence", "99"),
+        ("engine_cursor", {}),
+        ("session_revision", 99),
+        ("model_steps_reserved", 2),
+        ("sequence", 99),
     ],
 )
 async def test_resume_rejects_corrupt_checkpoint_before_consuming_response(
     tmp_path: Path,
-    column: str,
-    value: str,
+    field: str,
+    value: object,
 ) -> None:
+    import json
+
     registry = ToolRegistry()
     registry.register(AskQuestionTool())
     path = tmp_path / "lifecycle.db"
@@ -249,16 +251,23 @@ async def test_resume_rejects_corrupt_checkpoint_before_consuming_response(
     before_run = store.load_run("run-checkpoint-drift")
     before_interaction = store.load_interaction(waiting.pending_interaction.interaction_id)
 
-    statement = {
-        "cursor_json": "UPDATE run_checkpoints SET cursor_json = ? WHERE run_id = ?",
-        "session_revision": ("UPDATE run_checkpoints SET session_revision = ? WHERE run_id = ?"),
-        "model_steps_reserved": (
-            "UPDATE run_checkpoints SET model_steps_reserved = ? WHERE run_id = ?"
-        ),
-        "sequence": "UPDATE run_checkpoints SET sequence = ? WHERE run_id = ?",
-    }[column]
     with sqlite3.connect(path) as connection:
-        connection.execute(statement, (value, "run-checkpoint-drift"))
+        row = connection.execute(
+            "SELECT payload_json FROM run_checkpoints WHERE run_id = ?",
+            ("run-checkpoint-drift",),
+        ).fetchone()
+        raw = json.loads(row[0])
+        raw[field] = value
+        if field == "sequence":
+            connection.execute(
+                "UPDATE run_checkpoints SET sequence = ?, payload_json = ? WHERE run_id = ?",
+                (value, json.dumps(raw), "run-checkpoint-drift"),
+            )
+        else:
+            connection.execute(
+                "UPDATE run_checkpoints SET payload_json = ? WHERE run_id = ?",
+                (json.dumps(raw), "run-checkpoint-drift"),
+            )
 
     provider = StaticProvider(text_response())
     resumed_store = SQLiteStore(path)

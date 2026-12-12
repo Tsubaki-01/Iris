@@ -34,10 +34,10 @@ def test_in_memory_revision_does_not_copy_history(monkeypatch: pytest.MonkeyPatc
     store = InMemoryLifecycleStore()
     _prepare_tool(store)
 
-    def reject_copy(value: object) -> None:
+    def reject_copy(*args: object, **kwargs: object) -> None:
         pytest.fail("revision read must not copy session history")
 
-    monkeypatch.setattr("iris.store.in_memory.deepcopy", reject_copy)
+    monkeypatch.setattr("iris.store.sqlite.decode_session_messages", reject_copy)
     assert store.load_session_revision("session-1") == 1
     assert store.load_session_revision("missing") == 0
 
@@ -49,7 +49,7 @@ def test_sqlite_revision_selects_only_revision(
     store = SQLiteStore(tmp_path / "revision.db")
     _prepare_tool(store)
     reads: list[tuple[str, str]] = []
-    connect = store._connect
+    connect = store._open
 
     def recording_connect() -> sqlite3.Connection:
         connection = connect()
@@ -64,7 +64,7 @@ def test_sqlite_revision_selects_only_revision(
         connection.set_authorizer(authorize)
         return connection
 
-    monkeypatch.setattr(store, "_connect", recording_connect)
+    monkeypatch.setattr(store, "_open", recording_connect)
     assert store.load_session_revision("session-1") == 1
     assert set(reads) == {("sessions", "revision"), ("sessions", "session_id")}
 

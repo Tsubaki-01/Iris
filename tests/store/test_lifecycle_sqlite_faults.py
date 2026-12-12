@@ -37,14 +37,10 @@ from iris.lifecycle import (
     SuspendRun,
 )
 from iris.message import Msg, ToolUseBlock
-from iris.store import SQLiteStore
+from iris.store import InMemoryLifecycleStore, SQLiteStore
 
-from .test_lifecycle_store_contract import (
-    _complete_history_turn,
-)
-from .test_lifecycle_store_contract import (
-    _create_command as _create_history_command,
-)
+from .test_lifecycle_store_contract import _complete_history_turn
+from .test_lifecycle_store_contract import _create_command as _create_history_command
 from .test_session_projection import _assert_session_projection
 
 _NOW = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
@@ -163,8 +159,7 @@ def test_statement_failure_rolls_back_the_complete_suspend_aggregate(
 
 
 def test_statement_failure_rolls_back_outcome_unknown_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Recovery 任一写入失败都必须保留旧 fence、claim、lane 与 events。"""
     original = sqlite_module._execute
@@ -174,9 +169,7 @@ def test_statement_failure_rolls_back_outcome_unknown_recovery(
     claimed = _prepare_claimed_tool(count_store)
 
     def count_statements(
-        connection: sqlite3.Connection,
-        sql: str,
-        params: tuple[object, ...] = (),
+        connection: sqlite3.Connection, sql: str, params: tuple[object, ...] = ()
     ) -> sqlite3.Cursor:
         nonlocal statement_count
         statement_count += 1
@@ -216,10 +209,7 @@ def test_statement_failure_rolls_back_outcome_unknown_recovery(
             patcher.setattr(sqlite_module, "_execute", fail_statement)
             with pytest.raises(IrisRunPersistenceError):
                 store.recover_active_run(
-                    _recovery_command(
-                        claimed.run.revision,
-                        claimed.checkpoint.sequence,
-                    )
+                    _recovery_command(claimed.run.revision, claimed.checkpoint.sequence)
                 )
 
         assert path.read_bytes() == before
@@ -232,12 +222,12 @@ def test_statement_failure_rolls_back_outcome_unknown_recovery(
         _assert_session_projection(reopened, "run-1")
         with sqlite3.connect(path) as connection:
             activation = connection.execute(
-                "SELECT status, outcome FROM run_activations WHERE activation_id = ?",
+                "SELECT status, json_extract(payload_json, '$.outcome') FROM run_activations "
+                "WHERE activation_id = ?",
                 ("act-1",),
             ).fetchone()
             lane = connection.execute(
-                "SELECT run_id FROM session_run_lanes WHERE session_id = ?",
-                ("session-1",),
+                "SELECT run_id FROM session_run_lanes WHERE session_id = ?", ("session-1",)
             ).fetchone()
         assert activation == ("active", None)
         assert lane == ("run-1",)
@@ -309,8 +299,7 @@ def test_partial_session_message_insert_rolls_back_complete_model_commit(
 
 
 def test_fork_second_message_failure_rolls_back_session_and_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """复制第二条消息失败必须撤销目标和首条消息，并保留正确的持久化错误。"""
     store = SQLiteStore(tmp_path / "fork-copy-failure.db")
@@ -318,7 +307,7 @@ def test_fork_second_message_failure_rolls_back_session_and_history(
     source_before = store.load_session("main")
     run_before = store.load_run("source")
     events_before = store.list_events("source")
-    original_connect = store._connect
+    original_connect = store._open
     injected_connections: list[sqlite3.Connection] = []
 
     def connect_with_copy_failure() -> sqlite3.Connection:
@@ -337,7 +326,7 @@ def test_fork_second_message_failure_rolls_back_session_and_history(
 
     try:
         with monkeypatch.context() as patcher:
-            patcher.setattr(store, "_connect", connect_with_copy_failure)
+            patcher.setattr(store, "_open", connect_with_copy_failure)
             with pytest.raises(IrisRunPersistenceError) as captured:
                 store.fork_session(
                     ForkSession(source_run_id="source", target_session_id="branch-failed", now=_NOW)
@@ -613,3 +602,38 @@ def _recovery_command(run_revision: int, checkpoint_sequence: int) -> RecoverAct
         new_activation_id="act-recovered",
         now=_NOW,
     )
+
+
+@pytest.mark.parametrize("memory", [True, False])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), object()])
+def test_checkpoint_encoding_failure_rolls_back_create(
+    tmp_path: Path, value: object, memory: bool
+) -> None:
+    """在 run、lane 和 activation 插入后，检查点编码失败必须回滚整个事务。"""
+    store = InMemoryLifecycleStore() if memory else SQLiteStore(tmp_path / "encoding.db")
+    command = _create_command()
+    command.initial_checkpoint.engine_cursor["bad"] = value
+    with pytest.raises(IrisRunPersistenceError):
+        store.create_run(command)
+    assert store.load_run(command.request.run_id) is None
+    assert store.load_session_lane(command.request.session_id) is None
+    assert store.create_run(_create_command()).run.revision == 1
+
+
+def test_corrupt_interaction_and_activation_are_rejected(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "broken.db")
+    created = store.create_run(_create_command())
+    command = _suspend_command(created.run.revision)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE run_activations SET payload_json = 'invalid'")
+    with pytest.raises(IrisRunPersistenceError):
+        store.suspend_run(command)
+    assert store.list_tool_calls("run-1") == []
+
+    store = SQLiteStore(tmp_path / "interaction.db")
+    store.create_run(_create_command())
+    store.suspend_run(command)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE run_interactions SET payload_json = 'invalid'")
+    with pytest.raises(IrisRunPersistenceError):
+        store.load_interaction(command.pending_interaction.interaction_id)

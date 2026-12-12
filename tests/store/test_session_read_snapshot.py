@@ -75,10 +75,10 @@ def test_session_metadata_and_message_rows_share_one_snapshot(
     advanced = False
 
     def metadata(
-        connection: sqlite3.Connection, session_id: str, *, operation: str
+        connection: sqlite3.Connection, session_id: str
     ) -> sqlite_module._SessionMetadata | None:
         nonlocal advanced
-        result = original(connection, session_id, operation=operation)
+        result = original(connection, session_id)
         if not advanced:
             advanced = True
             writer.commit_run_input(command)

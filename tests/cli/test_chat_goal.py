@@ -145,9 +145,10 @@ def test_chat_goal_reaches_completed_after_two_bound_runs(
     assert goal.objective == '修复  "空输入" 并测试'
     assert goal.run_options.limits.max_model_steps == 4
     assert goal.run_options.runtime.include_tools
-    assert len(store._runs) == 2
-    assert all(run.phase is RunPhase.TERMINAL for run in store._runs.values())
-    assert all(store.get_goal_run(run_id).goal_id == goal.goal_id for run_id in store._runs)
+    runs = store.list_runs("cli").items
+    assert len(runs) == 2
+    assert all(run.phase is RunPhase.TERMINAL for run in runs)
+    assert all(store.get_goal_run(run.run_id).goal_id == goal.goal_id for run in runs)
     assert len(store.load_session("cli").messages) >= 6
     assert provider_threads and threading.get_ident() not in provider_threads
     assert any("轮数: 2/20" in text for text in output)
@@ -224,7 +225,7 @@ def test_invalid_and_disabled_goal_commands_never_become_chat_input(tmp_path: Pa
         )
         == 0
     )
-    assert not provider.requests and not store._runs
+    assert not provider.requests and not store.list_runs("cli").items
     assert any("/goal" in message for message in output)
     assert any("goal.enabled" in message for message in output)
     assert any("用法" in message for message in output)
@@ -351,7 +352,7 @@ def test_goal_resume_waiting_restores_original_prompt_and_answer_route(tmp_path:
         assert finished.wait(5)
         assert store.load_interaction(interaction_id).response.answer == "确认继续"
         assert runner.get_run("waiting").phase is RunPhase.TERMINAL
-        assert len(store._runs) == 1
+        assert len(store.list_runs("cli").items) == 1
         goal = store.get_current_goal("cli")
         assert goal.rounds_started == 1 and goal.status == "paused"
         assert errors == []

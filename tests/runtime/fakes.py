@@ -50,8 +50,8 @@ from iris.runtime import (
     ToolBridge,
     ToolCallClaim,
 )
-from iris.store._context_projection import append_result_projections
 from iris.store._session_projection import advance_session_read_state, protected_run_indices
+from iris.store._transitions import append_result_projections
 from iris.tools import (
     DefaultPermissionPolicy,
     PermissionPolicy,

@@ -2,7 +2,6 @@
 
 import sqlite3
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -97,7 +96,7 @@ def test_projection_commit_preserves_history_usage_and_memory(store: LifecycleSt
     assert committed.checkpoint.engine_cursor == ready.checkpoint.engine_cursor
     assert committed.run.checkpoint_sequence == command.checkpoint.sequence
     assert store.list_events(ready.run.run_id) == events
-    if isinstance(store, SQLiteStore):
+    if type(store) is SQLiteStore:
         assert SQLiteStore(store.path).load_session("session") == after
 
     with pytest.raises(IrisRunStateError, match="投影"):
@@ -165,7 +164,6 @@ def test_sqlite_projection_and_run_updates_roll_back_with_checkpoint_failure(
         connection: sqlite3.Connection,
         current: RunCheckpoint,
         updated: RunCheckpoint,
-        updated_at: datetime,
     ) -> None:
         raise sqlite3.OperationalError("injected checkpoint failure")
 

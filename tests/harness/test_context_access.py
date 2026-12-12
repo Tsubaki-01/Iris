@@ -6,7 +6,6 @@ import pytest
 
 from iris.exceptions import IrisToolExecutionError
 from iris.harness._context_access import ContextAccess
-from iris.lifecycle import SessionReadState, SessionSnapshot
 from iris.message import (
     ImageBlock,
     ImageFileRef,
@@ -17,8 +16,6 @@ from iris.message import (
     image_reference_text,
 )
 from iris.store import InMemoryLifecycleStore
-from iris.store._session_projection import advance_session_read_state
-from iris.store.in_memory import _MemorySession
 from iris.tools import (
     ToolArtifactStore,
     ToolExecutionContext,
@@ -32,10 +29,15 @@ from iris.tools.context_access import ContextReadInput, ContextReadTool, Context
 def _access(messages: list[Msg]) -> ContextAccess:
     """准备专属于会话 one 的已提交原文 fixture。"""
     store = InMemoryLifecycleStore()
-    snapshot = SessionSnapshot(session_id="one", messages=messages)
-    store._sessions["one"] = _MemorySession(
-        snapshot, advance_session_read_state(SessionReadState(), 0, messages)
-    )
+    with store._connect() as db:
+        db.execute(
+            "INSERT INTO sessions(session_id,message_count,updated_at) VALUES ('one',?,?)",
+            (len(messages), "2026-01-01T00:00:00+00:00"),
+        )
+        db.executemany(
+            "INSERT INTO session_messages VALUES ('one',?,?)",
+            [(i, msg.model_dump_json()) for i, msg in enumerate(messages, 1)],
+        )
     return ContextAccess(store)
 
 

@@ -61,7 +61,6 @@ from iris.lifecycle import (
     RunUsage,
     SessionCompaction,
     SessionContextWindow,
-    SessionSnapshot,
     SubagentRunLink,
     SuspendRun,
     TokenUsage,
@@ -659,7 +658,7 @@ def test_compaction_terminal_snapshot_covers_every_settlement_path(
     assert session.compaction == summary
     assert terminal.run.terminal_session_message_count == len(session.messages)
     assert lifecycle_store.load_run(terminal.run.run_id) == terminal.run
-    if isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is SQLiteStore:
         reopened = SQLiteStore(lifecycle_store.path)
         assert reopened.load_run(terminal.run.run_id).terminal_compaction == summary
         assert reopened.load_session("session-1").compaction == summary
@@ -1351,7 +1350,7 @@ def test_recovery_without_closer_keeps_committed_message_cutoff(
     assert lifecycle_store.load_session("session-1").revision == 1
     with pytest.raises(IrisRunConflictError):
         lifecycle_store.recover_active_run(command)
-    if isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is SQLiteStore:
         reopened = SQLiteStore(lifecycle_store.path)
         assert reopened.load_run("run-1").terminal_session_message_count == 2
 
@@ -1381,24 +1380,45 @@ def test_run_record_parsing_rejects_inconsistent_terminal_cutoff(
 @pytest.mark.parametrize("messages", [[], [Msg.user("continue"), Msg.assistant("done")]])
 def test_memory_session_append_preserves_direct_source(messages: list[Msg]) -> None:
     """追加历史和空增量都保留会话直接来源。"""
-    original = SessionSnapshot(
-        session_id="branch",
-        messages=[Msg.user("inherited")],
-        forked_from_run_id="source-run",
+    store = InMemoryLifecycleStore()
+    _complete_history_turn(store, run_id="source-run", session_id="main")
+    original = store.fork_session(
+        ForkSession(source_run_id="source-run", target_session_id="branch", now=_NOW)
     )
-    from iris.lifecycle import SessionReadState
-    from iris.store._session_projection import advance_session_read_state
-    from iris.store.in_memory import _MemorySession
-
-    aggregate = _MemorySession(
-        original, advance_session_read_state(SessionReadState(), 0, original.messages)
+    created = _create(store, session_id="branch", session_revision=original.revision)
+    reserved = store.reserve_model_step(
+        ReserveModelStep(
+            run_id="run-1",
+            expected_run_revision=created.run.revision,
+            activation_id="activation-1",
+            now=_T1,
+        )
+    ).commit
+    revision = original.revision + bool(messages)
+    store.commit_model_step(
+        CommitModelStep(
+            run_id="run-1",
+            expected_run_revision=reserved.run.revision,
+            activation_id="activation-1",
+            expected_session_revision=original.revision,
+            message_delta=messages,
+            usage=RunUsage(model_steps_reserved=1, model_steps_committed=1),
+            checkpoint=_checkpoint(
+                run_id="run-1",
+                sequence=2,
+                activation_id="activation-1",
+                session_revision=revision,
+                reserved=1,
+                committed=1,
+            ),
+            assistant_message=None,
+            now=_T1,
+        )
     )
-    appended = InMemoryLifecycleStore._append_messages(aggregate, messages)
-    assert appended.snapshot.forked_from_run_id == "source-run"
-    assert appended.snapshot.messages == [*original.messages, *messages]
-    assert appended.snapshot.revision == (1 if messages else 0)
-    if not messages:
-        assert appended is aggregate
+    appended = store.load_session("branch")
+    assert appended.forked_from_run_id == "source-run"
+    assert appended.messages == [*original.messages, *messages]
+    assert appended.revision == revision
 
 
 def test_create_and_read_are_copy_isolated(lifecycle_store: LifecycleStore) -> None:
@@ -1449,7 +1469,7 @@ def test_sqlite_corrupt_point_read_maps_decode_to_persistence_error(tmp_path: Pa
     _prepare_tool(store)
     with sqlite3.connect(store.path) as connection:
         connection.execute(
-            "UPDATE run_tool_calls SET arguments_json = '{' WHERE tool_call_id = 'call-tool'"
+            "UPDATE run_tool_calls SET payload_json = '{' WHERE tool_call_id = 'call-tool'"
         )
 
     with pytest.raises(IrisRunPersistenceError) as captured:
@@ -1476,12 +1496,12 @@ def test_session_lane_read_tracks_non_terminal_owner_without_mutation(
     assert lifecycle_store.load_session("session-1") == session_before
     assert lifecycle_store.load_checkpoint("run-1") == checkpoint_before
     assert lifecycle_store.list_events("run-1") == events_before
-    if isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is SQLiteStore:
         assert SQLiteStore(lifecycle_store.path).load_session_lane("session-1") == "run-1"
 
     waiting = _suspend(lifecycle_store, created)
     assert lifecycle_store.load_session_lane("session-1") == "run-1"
-    if isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is SQLiteStore:
         assert SQLiteStore(lifecycle_store.path).load_session_lane("session-1") == "run-1"
 
     lifecycle_store.finish_run(
@@ -1494,7 +1514,7 @@ def test_session_lane_read_tracks_non_terminal_owner_without_mutation(
         )
     )
     assert lifecycle_store.load_session_lane("session-1") is None
-    if isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is SQLiteStore:
         assert SQLiteStore(lifecycle_store.path).load_session_lane("session-1") is None
 
     second = _create(
@@ -1637,8 +1657,7 @@ def test_run_control_preserves_exact_session_identity(lifecycle_store: Lifecycle
 
 
 def test_sqlite_mutation_receipt_does_not_read_session_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """提交 delta 只返回 revision；完整 history 由显式读取取得。"""
     store = SQLiteStore(tmp_path / "lifecycle.db")
@@ -1646,23 +1665,22 @@ def test_sqlite_mutation_receipt_does_not_read_session_history(
     def reject_history(*args: object, **kwargs: object) -> None:
         pytest.fail("mutation receipt must not load full session history")
 
-    monkeypatch.setattr(store, "_select_session", reject_history)
+    monkeypatch.setattr(store, "load_session", reject_history)
     committed = _prepare_tool(store)
     assert committed.session_revision == 1
 
 
 def test_sqlite_reads_do_not_deepcopy_newly_decoded_facts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """SQLite row 解析已经创建独立对象，读取无需再次复制。"""
     store = SQLiteStore(tmp_path / "lifecycle.db")
     _prepare_tool(store)
 
-    def reject_copy(value: object) -> None:
+    def reject_copy(value: object, memo: object) -> None:
         pytest.fail("SQLite read must return its newly decoded facts directly")
 
-    monkeypatch.setattr("iris.store.sqlite.deepcopy", reject_copy)
+    monkeypatch.setattr(Msg, "__deepcopy__", reject_copy)
     assert store.load_run("run-1") is not None
     assert len(store.load_session("session-1").messages) == 1
     assert store.load_checkpoint("run-1") is not None
@@ -1684,7 +1702,10 @@ def test_sqlite_usage_json_is_validated_at_row_load(tmp_path: Path, usage_json: 
     store = SQLiteStore(tmp_path / "lifecycle.db")
     _create(store)
     with sqlite3.connect(store.path) as connection:
-        connection.execute("UPDATE agent_runs SET usage_json = ?", (usage_json,))
+        connection.execute(
+            "UPDATE agent_runs SET payload_json = json_set(payload_json, '$.usage', json(?))",
+            (usage_json,),
+        )
     with pytest.raises(IrisRunPersistenceError):
         store.load_run("run-1")
 
@@ -2375,7 +2396,7 @@ def test_outcome_unknown_recovery_roundtrips_exact_activation_and_tool_facts(
         "activation.abandoned",
         "activation.started",
     ]
-    if isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is SQLiteStore:
         reopened = SQLiteStore(lifecycle_store.path)
         assert reopened.load_run("run-1") == recovered.run
         assert reopened.load_checkpoint("run-1") == recovered.checkpoint
@@ -2415,7 +2436,7 @@ def test_outcome_unknown_recovery_roundtrips_exact_activation_and_tool_facts(
     assert recovered.checkpoint.session_revision == session.revision
     assert recovered.run.terminal_session_message_count == 4
     assert lifecycle_store.load_run("run-1").terminal_session_message_count == 4
-    if not isinstance(lifecycle_store, SQLiteStore):
+    if type(lifecycle_store) is not SQLiteStore:
         return
     reopened = SQLiteStore(lifecycle_store.path)
     _assert_session_projection(reopened, "run-1")
@@ -2423,7 +2444,8 @@ def test_outcome_unknown_recovery_roundtrips_exact_activation_and_tool_facts(
     reopened_records = reopened.list_tool_calls("run-1")
     with sqlite3.connect(lifecycle_store.path) as connection:
         activation_fact = connection.execute(
-            "SELECT status, outcome FROM run_activations WHERE activation_id = ?",
+            "SELECT status, json_extract(payload_json, '$.outcome') "
+                "FROM run_activations WHERE activation_id = ?",
             ("activation-1",),
         ).fetchone()
 
@@ -2667,7 +2689,7 @@ def test_admit_child_run_is_atomic_and_parent_stays_prepared(
     assert store.load_session_lane("session-1") == "run-1"
     assert store.load_checkpoint("run-1").activation_id == "activation-1"
     assert len(store.list_events("run-1")) == 2
-    if isinstance(store, SQLiteStore):
+    if type(store) is SQLiteStore:
         reopened = SQLiteStore(store.path)
         assert reopened.load_subagent_link("parent", "delegate") == link
         assert reopened.load_run("run-1") == store.load_run("run-1")

@@ -97,7 +97,7 @@ def test_context_preserves_absolute_anchors_and_independent_objects(
     again = store.load_run_context(committed.run.run_id, include_tool_discovery=True)
     assert again.tool_discovery == _replay(messages).tool_discovery
     assert store.load_session("session").messages == messages
-    if isinstance(store, SQLiteStore):
+    if type(store) is SQLiteStore:
         assert (
             SQLiteStore(store.path).load_run_context(
                 committed.run.run_id, include_tool_discovery=True
@@ -170,38 +170,19 @@ def test_sqlite_context_decode_is_bounded_and_header_excludes_history(
     _seed(store, messages, count - 2)
     decoded: list[int] = []
     queries: list[str] = []
-    original_decode = sqlite_module.decode_session_messages
     original_single = sqlite_module.decode_session_message
-    original_connect = store._connect
+    original_connect = store._open
 
     def connect() -> sqlite3.Connection:
         connection = original_connect()
         connection.set_trace_callback(queries.append)
         return connection
 
-    def decode(
-        rows: Sequence[sqlite3.Row],
-        *,
-        expected_count: int,
-        path: Path,
-        operation: str,
-        start_count: int = 0,
-    ) -> list[Msg]:
-        decoded.extend(row["ordinal"] - 1 for row in rows)
-        return original_decode(
-            rows,
-            expected_count=expected_count,
-            path=path,
-            operation=operation,
-            start_count=start_count,
-        )
-
     def single(row: sqlite3.Row, *, path: Path, operation: str) -> Msg:
         decoded.append(row["ordinal"] - 1)
         return original_single(row, path=path, operation=operation)
 
-    monkeypatch.setattr(store, "_connect", connect)
-    monkeypatch.setattr(sqlite_module, "decode_session_messages", decode)
+    monkeypatch.setattr(store, "_open", connect)
     monkeypatch.setattr(sqlite_module, "decode_session_message", single)
     header = store.load_session_header("session")
     assert header.message_count == count
@@ -252,13 +233,10 @@ def test_sqlite_context_rows_and_projection_share_metadata_snapshot(
     advanced = False
 
     def metadata(
-        connection: sqlite3.Connection,
-        session_id: str,
-        *,
-        operation: str,
+        connection: sqlite3.Connection, session_id: str
     ) -> sqlite_module._SessionMetadata | None:
         nonlocal advanced
-        result = original(connection, session_id, operation=operation)
+        result = original(connection, session_id)
         if not advanced:
             advanced = True
             writer.commit_run_input(command)
@@ -292,7 +270,7 @@ def test_sqlite_empty_input_and_control_do_not_parse_discovery(tmp_path: Path) -
         store.load_run_context(command.run_id, include_tool_discovery=True)
 
 
-def test_memory_context_only_copies_returned_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_memory_context_decodes_without_copying_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     """旧前缀增长不会增加局部读取和窄 header 的消息深拷贝数。"""
     store = InMemoryLifecycleStore()
     _seed(store, _history(2000), 1998)
@@ -307,7 +285,8 @@ def test_memory_context_only_copies_returned_messages(monkeypatch: pytest.Monkey
     assert store.load_session_header("session").message_count == 2000
     assert copied == []
     context = store.load_run_context("run-input", include_tool_discovery=True)
-    assert len(copied) == len(context.raw_tail) + len(context.protected_prefix_messages) == 5
+    assert len(copied) == 0
+    assert len(context.raw_tail) + len(context.protected_prefix_messages) == 5
 
 
 @pytest.mark.parametrize("expired", [False, True])

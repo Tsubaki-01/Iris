@@ -314,7 +314,7 @@ async def test_goal_successor_failure_releases_handoff_without_refunding_admissi
         assert view.driver_error is not None and not view.armed
         expected_rounds = 2 if after_admission else 1
         assert runner.store.get_goal(created.view.goal.goal_id).rounds_started == expected_rounds
-        assert len(runner.store._runs) == expected_rounds
+        assert len(runner.store.list_runs("s").items) == expected_rounds
         if after_admission:
             assert view.run.phase is RunPhase.ACTIVE
             assert runner.store.get_goal_run(view.run.run_id).round_no == 2

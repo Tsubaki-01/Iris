@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from iris.exceptions import IrisGoalStateError
-from iris.goal.models import GoalReason, GoalReport, GoalSettlement, GoalStatus
+from iris.goal.models import GoalReason, GoalReport, GoalStatus
 from iris.goal.store import (
     AdmitGoalRun,
     ClearGoal,
@@ -375,23 +375,28 @@ def test_active_run_cannot_be_settled(store: GoalStore) -> None:
 
 
 def test_memory_settlement_build_failure_publishes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """回执候选构造失败时，进程内目标和绑定都不提前发布。"""
-    from iris.store import in_memory
+    """结算写入中途失败时，进程内目标和绑定都不提前发布。"""
+    import sqlite3
+
+    from iris.exceptions import IrisGoalPersistenceError
+    from iris.store import sqlite as sqlite_module
 
     store = InMemoryLifecycleStore()
     current = _admit(store)
     current = _step(store, current, [("report_goal", {"goal_report": _report(store)}, False)])
     _finish(store, current)
     goal, binding = store.get_goal("goal"), store.get_goal_run("run-1")
-    copy = in_memory.deepcopy
+    execute = sqlite_module._execute
 
-    def reject_settlement(value: object) -> object:
-        if isinstance(value, GoalSettlement):
-            raise RuntimeError("injected return projection failure")
-        return copy(value)
+    def fail_binding(
+        connection: sqlite3.Connection, sql: str, params: tuple[object, ...] = ()
+    ) -> sqlite3.Cursor:
+        if "UPDATE goal_runs" in sql:
+            raise sqlite3.OperationalError("injected settlement failure")
+        return execute(connection, sql, params)
 
-    monkeypatch.setattr(in_memory, "deepcopy", reject_settlement)
-    with pytest.raises(RuntimeError, match="projection failure"):
+    monkeypatch.setattr(sqlite_module, "_execute", fail_binding)
+    with pytest.raises(IrisGoalPersistenceError):
         store.settle_goal_run("run-1", now=_NOW)
     assert store.get_goal("goal") == goal
     assert store.get_goal_run("run-1") == binding
