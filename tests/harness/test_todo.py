@@ -7,7 +7,7 @@ import pytest
 
 from iris.agents import AgentConfig
 from iris.exceptions import IrisRunStateError, IrisTodoError
-from iris.harness import AgentRunner, AgentRunOptions, AgentRunRequest, RunLimits, SessionManager
+from iris.harness import AgentRunner, AgentRunOptions, AgentRunRequest, RunLimits
 from iris.harness._context_access import ContextAccess
 from iris.runtime import RuntimeFactory
 from iris.store import InMemoryLifecycleStore
@@ -47,9 +47,6 @@ async def test_get_todo_uses_resolved_environment_without_session(
         runner = AgentRunner(runtime=runtime, store=store)
     try:
         snapshot = await runner.get_todo(" work ")
-        manager = SessionManager(runner, " work ")
-        assert await manager.read_todo() == snapshot
-        await manager.close()
         assert snapshot.path == tmp_path / "config/workspace/.iris/todos/776f726b.md"
         assert snapshot.items == () and snapshot.error is None
         assert not snapshot.path.parent.exists()

@@ -56,7 +56,7 @@ async def test_failed_batch_and_failed_publish_preserve_file(tmp_path: Path) -> 
     )
     assert result.is_error and "missing" in result.error.message
     assert _path(tmp_path).read_bytes() == before
-    with patch("iris.context.working_memory.os.replace", side_effect=OSError("disk error")):
+    with patch("os.replace", side_effect=OSError("disk error")):
         result = await _call(tmp_path, [{"op": "add", "text": "新事实"}])
     assert result.is_error and "disk error" in str(result.error)
     assert _path(tmp_path).read_bytes() == before

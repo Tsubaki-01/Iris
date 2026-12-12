@@ -285,12 +285,18 @@ async def test_main_request_uses_deadline_remaining_after_summary(
     provider.on_summary = lambda: setattr(commits, "deadline", 2)
     timeouts: list[float | None] = []
     original_wait = asyncio.wait_for
+    original_timeout = asyncio.timeout
 
     async def capture_timeout(future: Coroutine[Any, Any, Any], timeout: float | None) -> Any:
         timeouts.append(timeout)
         return await original_wait(future, timeout)
 
+    def capture_deadline(delay: float | None) -> asyncio.Timeout:
+        timeouts.append(delay)
+        return original_timeout(delay)
+
     monkeypatch.setattr(asyncio, "wait_for", capture_timeout)
+    monkeypatch.setattr(asyncio, "timeout", capture_deadline)
     result = await runtime.execute(activation, commits=commits, cancellation=cancellation)
     assert result.outcome == RuntimeActivationOutcome.COMPLETED
     assert timeouts == [10, 2]
