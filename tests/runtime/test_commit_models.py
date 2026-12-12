@@ -8,11 +8,14 @@ from types import FrameType
 import pytest
 from pydantic import ValidationError
 
-from iris.lifecycle import RuntimeExecutionOptions
+from iris.harness import SubmitReceipt
+from iris.hitl import ApprovedToolCall
+from iris.lifecycle import AgentRunRequest, RuntimeExecutionOptions
 from iris.message import Msg, ToolUseBlock
 from iris.runtime import (
     ModelStepReservation,
     RuntimeActivationInput,
+    RuntimeApprovedToolCall,
     RuntimeCursor,
     RuntimeModelStepCommit,
     RuntimeRunInputCommit,
@@ -20,6 +23,28 @@ from iris.runtime import (
     RuntimeToolResultCommit,
 )
 from iris.tools import ToolResult
+
+
+def test_request_identifiers_trim_text_and_preserve_optional_none() -> None:
+    request = AgentRunRequest(input="input", session_id=" session ", run_id=" run ")
+    assert (request.session_id, request.run_id) == ("session", "run")
+    assert AgentRunRequest(input="input", run_id=None).run_id is None
+    with pytest.raises(ValidationError, match="run_id 不能为空"):
+        AgentRunRequest(input="input", run_id="  ")
+
+
+@pytest.mark.parametrize("model", [ApprovedToolCall, RuntimeApprovedToolCall])
+def test_approval_identifiers_keep_field_specific_errors(
+    model: type[ApprovedToolCall] | type[RuntimeApprovedToolCall],
+) -> None:
+    with pytest.raises(ValidationError, match="tool_call_id 不能为空"):
+        model(interaction_id="a", tool_call_id="  ", tool_name="write", fingerprint="a" * 64)
+
+
+def test_submission_rejects_blank_identity() -> None:
+    with pytest.raises(ValidationError, match="submission_id 不能为空"):
+        SubmitReceipt(submission_id="  ", run_id="run", mode=None, state="delivered")
+
 
 
 @pytest.mark.parametrize(

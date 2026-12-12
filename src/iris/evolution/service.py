@@ -39,7 +39,6 @@ from .models import (
     EvolutionLearningReadiness,
     EvolutionMaintenanceScope,
     EvolutionMaterial,
-    EvolutionRange,
     EvolutionResult,
     EvolutionSession,
     EvolutionSource,
@@ -322,11 +321,23 @@ class EvolutionService:
         )
         selected: list[EvolutionMaterial] = []
         serialized: list[str] = []
-        request = self._request(prompt, prefix + suffix)
+        response_format = structured_output(_SkillResponse)
+
+        def build(content: str) -> LLMRequest:
+            """所有候选前缀共享本次输出契约。"""
+            return LLMRequest(
+                model=self.model,
+                messages=[Msg.system(prompt), Msg.user(content)],
+                max_tokens=self.config.output_budget_tokens,
+                temperature=0,
+                response_format=response_format,
+            )
+
+        request = build(prefix + suffix)
         for material in materials:
             check_generation_cancelled()
             serialized.append(json.dumps(material.model_dump(mode="json"), ensure_ascii=False))
-            candidate = self._request(prompt, prefix + ", ".join(serialized) + suffix)
+            candidate = build(prefix + ", ".join(serialized) + suffix)
             if self.provider.estimate_input_tokens(candidate) > self.config.input_budget_tokens:
                 if not selected:
                     raise IrisEvolutionError("项目经验输入预算不足以容纳完整消息与策略")
@@ -334,15 +345,6 @@ class EvolutionService:
             selected.append(material)
             request = candidate
         return baseline, tuple(selected), request
-
-    def _request(self, prompt: str, content: str) -> LLMRequest:
-        return LLMRequest(
-            model=self.model,
-            messages=[Msg.system(prompt), Msg.user(content)],
-            max_tokens=self.config.output_budget_tokens,
-            temperature=0,
-            response_format=structured_output(_SkillResponse),
-        )
 
     def _parse(self, response: LLMResponse) -> tuple[_SkillResponse, str | None]:
         """只在模型输出边界解析 JSON 与发布文件额度。"""
@@ -528,14 +530,6 @@ class EvolutionService:
                 publication_id=publication.publication_id,
                 status="updated" if content is not None else "no_change",
                 reason=parsed.reason,
-                consumed_ranges=tuple(
-                    EvolutionRange.model_construct(
-                        source=item.source,
-                        start_message_count=item.start_message_count,
-                        end_message_count=item.end_message_count,
-                    )
-                    for item in selected
-                ),
                 usage=usage,
                 has_more=issue is not None
                 or pending.has_more

@@ -99,15 +99,18 @@ class PromptSnapshot:
         """返回本次操作已经冻结的来源；可用不等于全部模板被注入请求。"""
         return self.renderer.source_documents()
 
-    def with_template(self, prompt_id: str, source: str) -> PromptSnapshot:
-        """在原冻结源中替换一个命名模板，不回读磁盘或修改原快照。"""
+    def _template_path(self, prompt_id: str) -> Path:
         try:
-            filename = _PROMPT_FILES[prompt_id]
+            return self.root / _PROMPT_FILES[prompt_id]
         except KeyError as exc:
             raise IrisTemplateError(
                 "未知项目模板", prompt_id=prompt_id, path=str(self.root)
             ) from exc
-        return PromptSnapshot(self.root, self.renderer.with_template(self.root / filename, source))
+
+    def with_template(self, prompt_id: str, source: str) -> PromptSnapshot:
+        """在原冻结源中替换一个命名模板，不回读磁盘或修改原快照。"""
+        renderer = self.renderer.with_template(self._template_path(prompt_id), source)
+        return PromptSnapshot(self.root, renderer)
 
     def render(self, prompt_id: str, variables: dict[str, Any]) -> str:
         """按固定 ID 渲染模板，保留 Jinja 原始输出。
@@ -122,10 +125,4 @@ class PromptSnapshot:
         Raises:
             IrisTemplateError: ID 未定义，或模板读取、解析与渲染失败。
         """
-        try:
-            filename = _PROMPT_FILES[prompt_id]
-        except KeyError as exc:
-            raise IrisTemplateError(
-                "未知项目模板", prompt_id=prompt_id, path=str(self.root)
-            ) from exc
-        return self.renderer.render_file(self.root / filename, variables)
+        return self.renderer.render_file(self._template_path(prompt_id), variables)

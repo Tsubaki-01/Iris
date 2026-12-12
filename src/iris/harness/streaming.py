@@ -3,13 +3,14 @@
 本模块只桥接同进程 typed facts，不分配 live cursor，也不执行 fan-out。
 
 Example:
-    sink = _RuntimeLiveSink(publisher)
+    sink = _RuntimeLiveSink(publisher.publish)
 """
 
 # region imports
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -103,12 +104,12 @@ class LivePublisher(Protocol):
 class _RuntimeLiveSink(RuntimeEventSink):
     """把 runtime sink 调用直接委托给 harness publisher。"""
 
-    def __init__(self, publisher: LivePublisher) -> None:
-        self._publisher = publisher
+    def __init__(self, publish: Callable[[LiveFact], None]) -> None:
+        self._publish = publish
 
     def emit(self, event: RuntimeStreamEvent | ContextPreparation) -> None:
         """把 runtime live event 原样发布。"""
-        self._publisher.publish(event)
+        self._publish(event)
 
 
 class _LineagePublisher:

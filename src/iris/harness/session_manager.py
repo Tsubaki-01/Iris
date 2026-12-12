@@ -24,14 +24,14 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     TypeAdapter,
     ValidationInfo,
-    field_validator,
     model_validator,
 )
 
@@ -87,6 +87,16 @@ type SubmissionFailureReason = Literal[
 # endregion
 
 
+def _validate_text(value: str, info: ValidationInfo) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError(f"{info.field_name} 不能为空")
+    return normalized
+
+
+_RequiredText = Annotated[str, AfterValidator(_validate_text)]
+
+
 class SubmitReceipt(BaseModel):
     """一次普通输入 admission 的不可变即时回执。
 
@@ -103,18 +113,10 @@ class SubmitReceipt(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    submission_id: str
-    run_id: str
+    submission_id: _RequiredText
+    run_id: _RequiredText
     mode: SubmissionMode | None
     state: Literal["pending", "delivered"]
-
-    @field_validator("submission_id", "run_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError(f"{info.field_name} 不能为空")
-        return normalized
 
     @model_validator(mode="after")
     def _validate_state(self) -> SubmitReceipt:
@@ -143,19 +145,11 @@ class SubmissionEvent(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    submission_id: str
-    run_id: str
+    submission_id: _RequiredText
+    run_id: _RequiredText
     mode: SubmissionMode
     state: Literal["pending", "delivered", "failed"]
     reason: SubmissionFailureReason | None = None
-
-    @field_validator("submission_id", "run_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError(f"{info.field_name} 不能为空")
-        return normalized
 
     @model_validator(mode="after")
     def _validate_reason(self) -> SubmissionEvent:
@@ -1169,19 +1163,7 @@ class SessionManager:
                 and run.cancellation_requested_at is None
             ):
                 return RestoreReceipt(run_id, "attached_waiting", self._control)
-            started = asyncio.Event()
-            task = asyncio.create_task(
-                self._runner._recover_managed(
-                    run_id,
-                    expected_activation_id=expected_activation_id,
-                    steering=self._steering,
-                    durable_event_callback=self._relay_run_event,
-                    activation_started=started,
-                )
-            )
-            self._current_task = task
-            self._admission_started = started
-            self._attach_settlement_callback(task, run_id, submission=None)
+            task, started = self._create_recovery_task_locked(run_id, expected_activation_id)
             self._refresh_control()
             try:
                 await self._wait_for_admission(task, started)
@@ -1354,7 +1336,7 @@ class SessionManager:
                         if run_id == admission.item.run_id:
                             run_id = None
                     else:
-                        self._complete_follow_up_success_locked(admission)
+                        self._complete_follow_up_locked(admission, succeeded=True)
                 self._fail_items(self._pending.drain_all_pending(), reason="session_closed")
                 for pending_run_id in tuple(self._maintenance_handoffs):
                     self._release_maintenance_handoff(pending_run_id)
@@ -1418,6 +1400,25 @@ class SessionManager:
             if event is None:
                 return
             yield event
+
+    def _create_recovery_task_locked(
+        self, run_id: str, expected_activation_id: str | None
+    ) -> tuple[asyncio.Task[RunResult], asyncio.Event]:
+        """在准入锁内登记恢复任务及其启动信号。"""
+        started = asyncio.Event()
+        task = asyncio.create_task(
+            self._runner._recover_managed(
+                run_id,
+                expected_activation_id=expected_activation_id,
+                steering=self._steering,
+                durable_event_callback=self._relay_run_event,
+                activation_started=started,
+            )
+        )
+        self._current_task = task
+        self._admission_started = started
+        self._attach_settlement_callback(task, run_id, submission=None)
+        return task, started
 
     def _create_start_task_locked(
         self,
@@ -1571,7 +1572,7 @@ class SessionManager:
                                 admission.outcome.set_result(
                                     task_error or IrisRunStateError("follow-up create 未形成 run")
                                 )
-                            self._complete_follow_up_failure_locked(admission)
+                            self._complete_follow_up_locked(admission, succeeded=False)
                     self._refresh_control()
                     return
                 # run 已 durable 存在即视为 follow-up 投递成功，run 自身成败与之无关。
@@ -1582,7 +1583,7 @@ class SessionManager:
                     if admission is not None:
                         if not admission.outcome.done():
                             admission.outcome.set_result(None)
-                        self._complete_follow_up_success_locked(admission)
+                        self._complete_follow_up_locked(admission, succeeded=True)
                 if snapshot.phase is RunPhase.TERMINAL:
                     if self._event_buffer is not None:
                         self._event_buffer.mark_run_settled(run_id)
@@ -1693,11 +1694,8 @@ class SessionManager:
         # waiter 负责观察 admission，finalizer 负责在本方法被取消后仍能兜底应用 outcome。
         admission.waiter = asyncio.create_task(self._resolve_follow_up_admission(admission))
         admission.finalizer = asyncio.create_task(self._finalize_follow_up_admission(admission))
-        try:
-            # shield 让 outcome 不因本 await 被取消而丢失，交由 finalizer 继续结算。
-            await asyncio.shield(admission.outcome)
-        except asyncio.CancelledError:
-            raise
+        # shield 让 outcome 不因本 await 被取消而丢失，交由 finalizer 继续结算。
+        await asyncio.shield(admission.outcome)
         self._apply_follow_up_outcome_locked(admission)
 
     async def _resolve_follow_up_admission(self, admission: _FollowUpAdmission) -> None:
@@ -1729,31 +1727,18 @@ class SessionManager:
         """按已就绪的 ``outcome`` 把 follow-up 结算为 delivered 或 failed。"""
         if self._follow_up_admissions.get(admission.item.submission_id) is not admission:
             return
-        if admission.outcome.result() is None:
-            self._complete_follow_up_success_locked(admission)
-            return
-        self._complete_follow_up_failure_locked(admission)
+        self._complete_follow_up_locked(admission, succeeded=admission.outcome.result() is None)
 
-    def _complete_follow_up_success_locked(self, admission: _FollowUpAdmission) -> None:
-        """摘除 admission 并发出 delivered 事件。"""
-        # pop 兼作幂等闸门：多条结算路径只有第一条能取到它。
+    def _complete_follow_up_locked(self, admission: _FollowUpAdmission, *, succeeded: bool) -> None:
+        """只结算一次，创建失败时同时回退当前任务并清空后继输入。"""
         if self._follow_up_admissions.pop(admission.item.submission_id, None) is not admission:
             return
         self._release_maintenance_handoff(admission.item.run_id)
         self._cancel_follow_up_helpers(admission)
-        self._admitting_submission = None
-        self._emit_submission_event(admission.item, "delivered")
-
-    def _complete_follow_up_failure_locked(self, admission: _FollowUpAdmission) -> None:
-        """回退 facade 状态，并以 ``start_failed`` 结算该 follow-up 及其后继。
-
-        create 失败通常源于 session lane 或配置层面的问题，后续 follow-up 大概率同样失败，
-        因此一并结算而不是逐条重试。
-        """
-        if self._follow_up_admissions.pop(admission.item.submission_id, None) is not admission:
+        if succeeded:
+            self._admitting_submission = None
+            self._emit_submission_event(admission.item, "delivered")
             return
-        self._release_maintenance_handoff(admission.item.run_id)
-        self._cancel_follow_up_helpers(admission)
         if self._current_task is admission.task and self._current_run_id == admission.item.run_id:
             self._current_task = None
             self._current_run_id = None

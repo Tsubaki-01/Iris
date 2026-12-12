@@ -85,6 +85,7 @@ class GoalService:
             pending_run = self.store.load_run(binding.run_id)
             if pending_run is not None and pending_run.phase is RunPhase.TERMINAL:
                 settlement_pending = True
+                break
         run_binding = None if run is None else self.store.get_goal_run(run.run_id)
         interaction = (
             None

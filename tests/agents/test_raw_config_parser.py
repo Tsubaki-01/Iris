@@ -9,6 +9,18 @@ from iris.agents import load_agent_config, parse_agent_config
 from iris.exceptions import IrisConfigError
 
 
+def test_model_fields_preserve_whitespace_and_reject_blank_values(tmp_path: Path) -> None:
+    """模型路由保留声明原文，纯空白字段无效。"""
+    path = tmp_path / "agent.yaml"
+    model = {"provider": " openai ", "name": " test "}
+    raw = {"name": "test", "model": model, "system": "hello"}
+    parsed = parse_agent_config(raw, config_path=path)
+    assert (parsed.model.provider, parsed.model.name) == (" openai ", " test ")
+    for key in model:
+        with pytest.raises(IrisConfigError):
+            parse_agent_config({**raw, "model": {**model, key: " \t"}}, config_path=path)
+
+
 def test_raw_candidate_uses_original_path_without_rewriting_declarations(tmp_path: Path) -> None:
     """候选在写盘前解析，相对路径仍以原主 YAML 为基准。"""
     path = tmp_path / "configs" / "agent.yaml"

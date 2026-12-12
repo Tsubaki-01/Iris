@@ -57,6 +57,7 @@ from ..tools.subagent import (
     SubagentRouteTable,
 )
 from ..utils.sources import capture_source_reads
+from ._cleanup import wait_for_cleanup
 
 if TYPE_CHECKING:
     from ..observability.service import Observability
@@ -421,7 +422,8 @@ class HarnessSubagentController:
         if parent.phase is RunPhase.WAITING and parent_deadline is not None:
             deadline = parent_deadline if deadline is None else min(deadline, parent_deadline)
         remaining = None if deadline is None else (deadline - self.clock.now()).total_seconds()
-        if remaining is not None and remaining <= 0:
+
+        async def settle_timeout() -> ToolResult:
             await self.cancel_linked(
                 parent_run_id=parent.run_id,
                 parent_tool_call_id=parent_tool_call_id,
@@ -430,6 +432,9 @@ class HarnessSubagentController:
             return _error_result(
                 route.selector, "SUBAGENT_TIMEOUT", "Child agent timed out", child.run_id
             )
+
+        if remaining is not None and remaining <= 0:
+            return await settle_timeout()
         with self._parent_observation(parent.run_id, parent_tool_call_id):
             task = asyncio.create_task(operation())
         self._live_children[child.run_id] = (runner, task)
@@ -437,14 +442,7 @@ class HarnessSubagentController:
             try:
                 result = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
             except TimeoutError:
-                await self.cancel_linked(
-                    parent_run_id=parent.run_id,
-                    parent_tool_call_id=parent_tool_call_id,
-                    reason="subagent timeout",
-                )
-                return _error_result(
-                    route.selector, "SUBAGENT_TIMEOUT", "Child agent timed out", child.run_id
-                )
+                return await settle_timeout()
             except asyncio.CancelledError:
                 cleanup = asyncio.create_task(
                     self.cancel_linked(
@@ -454,12 +452,7 @@ class HarnessSubagentController:
                     )
                 )
                 # 重复取消不能释放仍在 settlement 中的原 child ownership。
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        continue
-                cleanup.result()
+                await wait_for_cleanup(cleanup)
                 raise
             if result.run.phase is RunPhase.TERMINAL:
                 self._handoff_settlement_receipt(parent.run_id, parent_tool_call_id, child.run_id)

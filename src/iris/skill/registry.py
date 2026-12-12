@@ -49,13 +49,7 @@ class SkillRegistry:
 
     def missing(self, names: Iterable[str]) -> tuple[str, ...]:
         """按输入首次出现顺序返回去重后的缺失名称。"""
-        missing: list[str] = []
-        seen: set[str] = set()
-        for name in names:
-            if name not in self._by_name and name not in seen:
-                missing.append(name)
-                seen.add(name)
-        return tuple(missing)
+        return tuple(dict.fromkeys(name for name in names if name not in self._by_name))
 
     @property
     def diagnostics(self) -> tuple[SkillDiagnostic, ...]:

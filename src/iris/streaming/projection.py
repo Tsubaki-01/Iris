@@ -75,12 +75,15 @@ class _ProjectedLiveFact:
 
 def project_live_fact(fact: LiveFact) -> tuple[_ProjectedLiveFact, ...]:
     """原 scope 保持精确身份，额外投影到根会话树。"""
-    lineage = fact.lineage if isinstance(fact, LineagedLiveFact) else None
-    original = fact.fact if isinstance(fact, LineagedLiveFact) else fact
-    projected = _project_fact(original)
+    lineage = None
+    if isinstance(fact, LineagedLiveFact):
+        lineage = fact.lineage
+        fact = fact.fact
+    projected = _project_fact(fact)
     output: list[_ProjectedLiveFact] = []
     for item in projected:
-        item = replace(item, lineage=lineage)
+        if lineage is not None:
+            item = replace(item, lineage=lineage)
         output.append(item)
         if item.scope == "session":
             output.append(
@@ -270,18 +273,7 @@ def _run_and_session(
     """复制同一 allowlisted payload 到独立 run/session scopes。"""
     return (
         run_fact,
-        _ProjectedLiveFact(
-            scope="session",
-            scope_id=cast(str, run_fact.session_id),
-            kind=run_fact.kind,
-            run_id=run_fact.run_id,
-            session_id=run_fact.session_id,
-            activation_id=run_fact.activation_id,
-            durable_sequence=run_fact.durable_sequence,
-            payload=run_fact.payload,
-            critical=run_fact.critical,
-            coalescing_key=run_fact.coalescing_key,
-        ),
+        replace(run_fact, scope="session", scope_id=cast(str, run_fact.session_id)),
     )
 
 
@@ -392,22 +384,6 @@ def _project_model_event(
         "provider_sequence": event.sequence,
         "occurred_at": event.occurred_at.isoformat(),
     }
-    if isinstance(event, ModelResponseStarted):
-        base["response_id"] = event.response_id
-        return _runtime_projection(
-            runtime_event,
-            kind="model.response.started",
-            payload=base,
-            critical=True,
-        )
-    if isinstance(event, ModelBlockStarted):
-        base.update(_block_payload(event.block))
-        return _runtime_projection(
-            runtime_event,
-            kind="model.block.started",
-            payload=base,
-            critical=True,
-        )
     if isinstance(event, ModelBlockDelta):
         base.update(_block_payload(event.block))
         base.update(
@@ -431,14 +407,6 @@ def _project_model_event(
                 event.channel,
             ),
         )
-    if isinstance(event, ModelBlockCompleted):
-        base.update(_block_payload(event.block))
-        return _runtime_projection(
-            runtime_event,
-            kind="model.block.completed",
-            payload=base,
-            critical=True,
-        )
     if isinstance(event, ModelUsageUpdated):
         base["usage"] = _usage_payload(
             event.usage.input_tokens,
@@ -458,7 +426,17 @@ def _project_model_event(
                 "model.usage.updated",
             ),
         )
-    if isinstance(event, ModelResponseCompleted):
+    if isinstance(event, ModelResponseStarted):
+        kind = "model.response.started"
+        base["response_id"] = event.response_id
+    elif isinstance(event, ModelBlockStarted):
+        kind = "model.block.started"
+        base.update(_block_payload(event.block))
+    elif isinstance(event, ModelBlockCompleted):
+        kind = "model.block.completed"
+        base.update(_block_payload(event.block))
+    elif isinstance(event, ModelResponseCompleted):
+        kind = "model.response.completed"
         response = event.response
         base.update(
             {
@@ -474,30 +452,12 @@ def _project_model_event(
                 "semantic_output_emitted": event.semantic_output_emitted,
             }
         )
-        return _runtime_projection(
-            runtime_event,
-            kind="model.response.completed",
-            payload=base,
-            critical=True,
+    elif isinstance(event, (ModelResponseFailed, ModelResponseCancelled)):
+        kind = (
+            "model.response.failed"
+            if isinstance(event, ModelResponseFailed)
+            else "model.response.cancelled"
         )
-    if isinstance(event, ModelResponseFailed):
-        base.update(
-            {
-                "error": {
-                    "code": event.error.code,
-                    "message": event.error.message,
-                    "retryable": event.error.retryable,
-                },
-                "semantic_output_emitted": event.semantic_output_emitted,
-            }
-        )
-        return _runtime_projection(
-            runtime_event,
-            kind="model.response.failed",
-            payload=base,
-            critical=True,
-        )
-    if isinstance(event, ModelResponseCancelled):
         if event.error is not None:
             base["error"] = {
                 "code": event.error.code,
@@ -505,13 +465,9 @@ def _project_model_event(
                 "retryable": event.error.retryable,
             }
         base["semantic_output_emitted"] = event.semantic_output_emitted
-        return _runtime_projection(
-            runtime_event,
-            kind="model.response.cancelled",
-            payload=base,
-            critical=True,
-        )
-    assert_never(event)
+    else:
+        assert_never(event)
+    return _runtime_projection(runtime_event, kind=kind, payload=base, critical=True)
 
 
 def _runtime_projection(

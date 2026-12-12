@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -67,6 +68,13 @@ def _trim_required(value: str, *, field_name: str) -> str:
     return value
 
 
+def _validate_text(value: str, info: ValidationInfo) -> str:
+    return _trim_required(value, field_name=str(info.field_name))
+
+
+_RequiredText = Annotated[str, AfterValidator(_validate_text)]
+
+
 def make_call_fingerprint(
     *,
     session_id: str,
@@ -98,18 +106,13 @@ def make_call_fingerprint(
 class ToolCallSnapshot(BaseModel):
     """触发人工 gate 的精确工具调用身份。"""
 
-    tool_call_id: str
-    tool_name: str
+    tool_call_id: _RequiredText
+    tool_name: _RequiredText
     arguments: dict[str, Any]
-    workspace_root: str
+    workspace_root: _RequiredText
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-    @field_validator("tool_call_id", "tool_name", "workspace_root")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("arguments")
     @classmethod
@@ -121,29 +124,19 @@ class PermissionPrompt(BaseModel):
     """向人展示的一次工具权限确认。"""
 
     kind: Literal[InteractionKind.PERMISSION] = InteractionKind.PERMISSION
-    reason: str
+    reason: _RequiredText
 
     model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-    @field_validator("reason")
-    @classmethod
-    def _validate_reason(cls, value: str) -> str:
-        return _trim_required(value, field_name="reason")
 
 
 class QuestionPrompt(BaseModel):
     """向人展示的一次信息问题。"""
 
     kind: Literal[InteractionKind.QUESTION] = InteractionKind.QUESTION
-    question: str
+    question: _RequiredText
     options: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-    @field_validator("question")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("options")
     @classmethod
@@ -167,14 +160,9 @@ class QuestionInteractionResponse(BaseModel):
     """人工对问题请求的自由文本回答。"""
 
     kind: Literal[InteractionKind.QUESTION] = InteractionKind.QUESTION
-    answer: str
+    answer: _RequiredText
 
     model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-    @field_validator("answer")
-    @classmethod
-    def _validate_answer(cls, value: str) -> str:
-        return _trim_required(value, field_name="answer")
 
 
 HumanInteractionPrompt = Annotated[
@@ -190,33 +178,23 @@ HumanInteractionResponse = Annotated[
 class ApprovedToolCall(BaseModel):
     """人工批准后返回给 lifecycle owner 的纯工具调用投影。"""
 
-    interaction_id: str
-    tool_call_id: str
-    tool_name: str
+    interaction_id: _RequiredText
+    tool_call_id: _RequiredText
+    tool_name: _RequiredText
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-    @field_validator("interaction_id", "tool_call_id", "tool_name")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
 
 class SubagentProxyOrigin(BaseModel):
     """Parent proxy 所对应的 exact child interaction 与期限归属。"""
 
-    child_run_id: str
-    child_interaction_id: str
-    agent_selector: str
+    child_run_id: _RequiredText
+    child_interaction_id: _RequiredText
+    agent_selector: _RequiredText
     expiry_owner: SubagentExpiryOwner | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True, use_enum_values=False)
-
-    @field_validator("child_run_id", "child_interaction_id", "agent_selector")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
 
 class HumanInteractionRequest(BaseModel):
@@ -232,11 +210,11 @@ class HumanInteractionRequest(BaseModel):
 class HumanInteraction(BaseModel):
     """持久化的一次人工 gate 与 response/close 状态。"""
 
-    interaction_id: str = Field(default_factory=_new_interaction_id)
-    session_id: str
-    run_id: str
+    interaction_id: _RequiredText = Field(default_factory=_new_interaction_id)
+    session_id: _RequiredText
+    run_id: _RequiredText
     step_index: int = Field(ge=0)
-    tool_call_id: str
+    tool_call_id: _RequiredText
     status: InteractionStatus = InteractionStatus.PENDING
     request: HumanInteractionRequest
     response: HumanInteractionResponse | None = None
@@ -245,19 +223,9 @@ class HumanInteraction(BaseModel):
     expires_at: datetime | None = None
     resolved_at: datetime | None = None
     closed_at: datetime | None = None
-    close_reason: str | None = None
+    close_reason: _RequiredText | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True, use_enum_values=False)
-
-    @field_validator("interaction_id", "session_id", "run_id", "tool_call_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("close_reason")
-    @classmethod
-    def _validate_close_reason(cls, value: str | None) -> str | None:
-        return None if value is None else _trim_required(value, field_name="close_reason")
 
     @field_validator("created_at", "expires_at", "resolved_at", "closed_at")
     @classmethod

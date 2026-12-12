@@ -108,7 +108,7 @@ def test_runtime_sink_forwards_compaction_status_unchanged(kind: str) -> None:
         activation_id="act-compact",
         step_index=3,
     )
-    _RuntimeLiveSink(publisher).emit(event)
+    _RuntimeLiveSink(publisher.publish).emit(event)
     assert publisher.facts == [event]
     assert publisher.facts[0] is event
     assert event.model_event is None

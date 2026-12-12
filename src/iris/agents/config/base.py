@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml  # type: ignore[import-untyped]
 from pydantic import (
@@ -12,8 +12,8 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StringConstraints,
     ValidationError,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -31,6 +31,7 @@ from ...speech.config import SpeechConfig
 from ...todo.config import TodoConfig
 from ...tools.builtin.web import WebProvider
 from ...utils.sources import SourceDocument
+from ._paths import AgentPath
 from .compaction import CompactionConfig
 from .context_policy import ContextPolicyConfig
 from .decision import AgentDecisionConfig
@@ -59,8 +60,8 @@ class ModelConfig(BaseModel):
         metadata (dict[str, Any]): 请求级元数据。
     """
 
-    provider: str
-    name: str
+    provider: str = Field(pattern=r"\S")
+    name: str = Field(pattern=r"\S")
     api_style: Literal["responses", "chat_completions"] = "responses"
     base_url: str | None = None
     temperature: float | None = None
@@ -73,14 +74,6 @@ class ModelConfig(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-    @field_validator("provider", "name")
-    @classmethod
-    def _validate_non_empty(cls, value: str) -> str:
-        """校验模型路由字段非空。"""
-        if not value.strip():
-            raise ValueError("模型 provider/name 不能为空")
-        return value
 
     def to_model_route(self) -> ModelRoute:
         """转换为现有 `ModelRoute`。
@@ -133,18 +126,9 @@ class ToolsConfig(BaseModel):
     builtin: list[str] = Field(default_factory=list)
     web_provider: WebProvider = "tavily"
     python: PythonToolsConfig = Field(default_factory=PythonToolsConfig)
-    subagent: Path | None = None
+    subagent: AgentPath | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-    @field_validator("subagent")
-    @classmethod
-    def _resolve_subagent_path(cls, value: Path | None, info: ValidationInfo) -> Path | None:
-        """按声明它的 parent YAML 解析 catalog 路径，不读取目标。"""
-        config_path: Path | None = (info.context or {}).get("config_path")
-        if value is not None and config_path is not None and not value.is_absolute():
-            return (config_path.parent / value).resolve()
-        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -159,18 +143,10 @@ class AgentSkillsConfig(BaseModel):
     """Agent 的 Skill 发现配置。"""
 
     enabled: bool = Field(default=False, strict=True)
-    root: str = ".agents/skills"
+    root: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = ".agents/skills"
     require: tuple[str, ...] = ()
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-    @field_validator("root")
-    @classmethod
-    def _validate_root(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("skills.root 不能为空")
-        return normalized
 
     @field_validator("require")
     @classmethod
@@ -224,21 +200,16 @@ class AgentContextConfig(BaseModel):
         path (Path): 独立 `context.yaml` 文件路径。
     """
 
-    path: Path
+    path: AgentPath
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     @field_validator("path", mode="before")
     @classmethod
-    def _validate_path(cls, value: Any, info: ValidationInfo) -> Any:
-        """校验 context 配置路径非空，并将相对路径解析为绝对路径。"""
+    def _validate_path(cls, value: Any) -> Any:
+        """在空字符串转换为当前目录前拒绝空路径。"""
         if isinstance(value, str) and not value.strip():
             raise ValueError("context.path 不能为空")
-        config_path: Path | None = (info.context or {}).get("config_path")
-        if config_path is not None:
-            p = Path(value)
-            if not p.is_absolute():
-                return (config_path.parent / p).resolve()
         return value
 
 
@@ -346,17 +317,13 @@ class AgentConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_goal_context(self) -> AgentConfig:
-        """目标的每步动态投影要求启用 context policy。"""
-        if self.goal.enabled and not self.context_policy.enabled:
-            raise ValueError("goal.enabled 要求 context_policy.enabled=true")
-        return self
-
-    @model_validator(mode="after")
-    def _validate_todo_context(self) -> AgentConfig:
-        """Todo 的当前文件投影要求启用 context policy。"""
-        if self.todo.enabled and not self.context_policy.enabled:
-            raise ValueError("todo.enabled 要求 context_policy.enabled=true")
+    def _validate_context_dependencies(self) -> AgentConfig:
+        """Goal 和 Todo 的动态投影依赖上下文策略。"""
+        if not self.context_policy.enabled:
+            if self.goal.enabled:
+                raise ValueError("goal.enabled 要求 context_policy.enabled=true")
+            if self.todo.enabled:
+                raise ValueError("todo.enabled 要求 context_policy.enabled=true")
         return self
 
     @model_validator(mode="after")

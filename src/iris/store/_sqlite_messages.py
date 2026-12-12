@@ -13,6 +13,17 @@ from ..exceptions import IrisRunPersistenceError
 from ..message.message import Msg
 
 
+def select_message_rows(
+    connection: sqlite3.Connection, session_id: str, start: int, end: int
+) -> list[sqlite3.Row]:
+    """在调用方事务中读取指定消息区间，解码时机由调用方决定。"""
+    return connection.execute(
+        "SELECT ordinal, message_json FROM session_messages "
+        "WHERE session_id = ? AND ordinal > ? AND ordinal <= ? ORDER BY ordinal",
+        (session_id, start, end),
+    ).fetchall()
+
+
 def decode_session_messages(
     rows: Sequence[sqlite3.Row],
     *,

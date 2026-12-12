@@ -69,7 +69,6 @@ class DeferredToolIndex:
     # region
     def __init__(self) -> None:
         """初始化空索引。"""
-        self._definitions: list[ToolDefinition] = []
         self._documents: list[
             tuple[ToolDefinition, dict[str, float], float, str]
         ] = []  # (definition, weighted_terms, weighted_document_length, haystack)
@@ -86,9 +85,11 @@ class DeferredToolIndex:
         Args:
             tools (Iterable[BaseTool]): 注册表中的工具对象集合。
         """
-        self._definitions = [tool.definition for tool in tools if tool.definition.deferred]
         self._documents = []
-        for definition in self._definitions:
+        for tool in tools:
+            definition = tool.definition
+            if not definition.deferred:
+                continue
             weighted_terms = _weighted_terms(definition)
             document_length = sum(weighted_terms.values())
             if document_length > 0:
@@ -133,7 +134,7 @@ class DeferredToolIndex:
             IrisToolValidationError: 当查询为空时抛出；无有效关键词返回空结果。
         """
         # --- 1. 验证查询语句并筛选文档 ---
-        normalized_query, query_terms, capped_limit = _validated_query(query, limit)
+        normalized_query, query_terms = _validated_query(query)
         if not query_terms:
             return []
         filtered_docs = [
@@ -174,42 +175,7 @@ class DeferredToolIndex:
 
         # --- 4. 排序并返回上限值 ---
         scored.sort(key=lambda item: (-item[0], item[1].name))
-        return [definition for _, definition in scored[:capped_limit]]
-
-    def naive_search(
-        self,
-        query: str,
-        *,
-        include_groups: set[str] | None = None,
-        limit: int = 10,
-    ) -> list[ToolDefinition]:
-        """按字符子串硬匹配搜索 deferred 工具。
-
-        这是 stage 4 最初的轻量搜索实现，保留给调试和对照测试使用。
-        实际生产环境应当使用 search 方法。
-
-        Args:
-            query (str): 搜索词。
-            include_groups (set[str] | None): 可选组过滤。
-            limit (int): 最大返回数量。
-
-        Returns:
-            list[ToolDefinition]: 相关查询的候选定义集合。
-        """
-        normalized_query, query_terms, capped_limit = _validated_query(query, limit)
-        if not query_terms:
-            return []
-        scored: list[tuple[int, ToolDefinition]] = []
-        for definition, _, _, haystack in self._documents:
-            if include_groups is not None and definition.group not in include_groups:
-                continue
-            score = sum(1 for term in query_terms if term in haystack)
-            if normalized_query in haystack:
-                score += 2
-            if score > 0:
-                scored.append((score, definition))
-        scored.sort(key=lambda item: (-item[0], item[1].name))
-        return [definition for _, definition in scored[:capped_limit]]
+        return [definition for _, definition in scored[:limit]]
 
     # endregion
 
@@ -295,24 +261,12 @@ class ToolSearchTool(BaseTool):
         return selection_result(self.name, search_input.queries, selected, decision_metadata)
 
 
-def _validated_query(query: str, limit: int) -> tuple[str, dict[str, float], int]:
-    """标准化并校验搜索参数。
-
-    Args:
-        query (str): 用户提供的原始搜索词。
-        limit (int): 外部请求的目标数量。
-
-    Returns:
-        tuple[str, dict[str, float], int]: 格式化搜索词，各词汇的查询权重表，受保护的 limit。
-
-    Raises:
-        IrisToolValidationError: 如果查询为空白则抛异常。
-    """
+def _validated_query(query: str) -> tuple[str, dict[str, float]]:
+    """拒绝空白查询，返回标准化搜索词和分词权重。"""
     normalized_query = query.strip().lower()
-    query_terms = _token_weights(normalized_query)
     if not normalized_query:
         raise IrisToolValidationError("tool_search query 不能为空")
-    return normalized_query, query_terms, limit
+    return normalized_query, _token_weights(normalized_query)
 
 
 def _bm25_score(
@@ -429,18 +383,6 @@ def _add_weighted_tokens(terms: dict[str, float], text: str, weight: float) -> N
         terms[token] = terms.get(token, 0.0) + weight * token_weight
 
 
-def _tokenize(text: str) -> list[str]:
-    """将工具搜索文本切分为小写基础 token。
-
-    Args:
-        text (str): 原始内容。
-
-    Returns:
-        list[str]: 格式化清洗后的小写字母与有效字符表。
-    """
-    return list(_token_weights(text))
-
-
 def _token_weights(text: str) -> dict[str, float]:
     """将搜索原文通过规则解析生成附带初步分词权重的字典。
 
@@ -470,10 +412,8 @@ def _add_cjk_token_weights(weights: dict[str, float], token: str) -> None:
     if len(token) == 1:
         weights[token] = weights.get(token, 0.0) + _CJK_SINGLE_WEIGHT
         return
-    if len(token) == 2:
-        weights[token] = weights.get(token, 0.0) + 1.0
-    else:
-        weights[token] = weights.get(token, 0.0) + 1.0
+    weights[token] = weights.get(token, 0.0) + 1.0
+    if len(token) > 2:
         for index in range(len(token) - 1):
             bigram = token[index : index + 2]
             weights[bigram] = weights.get(bigram, 0.0) + 1.0

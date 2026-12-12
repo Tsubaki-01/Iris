@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
+from collections.abc import Callable, Sequence
 from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -203,7 +204,7 @@ def _record_metadata(record: MemoryRecord) -> dict[str, Any]:
 
 
 def _flush_input(
-    namespace: str, slices: list[EpisodeSlice], progresses: tuple[EpisodeProgress, ...]
+    namespace: str, slices: Sequence[EpisodeSlice], progresses: tuple[EpisodeProgress, ...]
 ) -> dict[str, object]:
     """序列化固定原文片段并附带不参与消费的有限前情。"""
     progresses_by_episode = {progress.episode.id: progress for progress in progresses}
@@ -286,26 +287,14 @@ def _flush_input(
 
 
 def _select_flush(
-    namespace: str,
     progresses: tuple[EpisodeProgress, ...],
     provider: CompletionProvider,
-    model: str,
     config: MemoryGenerationConfig,
-    prompt: str,
+    build: Callable[[Sequence[EpisodeSlice]], LLMRequest],
 ) -> tuple[tuple[EpisodeSlice, ...], LLMRequest]:
     """先按记录选片，单条超长才二分截取固定字符区间。"""
     slices: list[EpisodeSlice] = []
     has_evidence = False
-
-    def build(pieces: list[EpisodeSlice]) -> LLMRequest:
-        return _request(
-            model,
-            prompt,
-            _flush_input(namespace, pieces, progresses),
-            config.flush_output_budget_tokens,
-            response_format=structured_output(_FlushResponse),
-            reasoning_effort=config.flush_reasoning_effort,
-        )
 
     for progress in progresses:
         for index in range(progress.cursor.record_index, len(progress.episode.records)):
@@ -378,21 +367,29 @@ async def flush(
             return service._observe_generation_result(
                 GenerationResult(namespace=namespace, stage="flush", status="empty")
             )
-        prompt = await service.run_async_io(
-            lambda: structured_memory_prompt(
-                prompt_snapshot, "memory_flush", _FLUSH_INSTRUCTIONS, _FlushResponse
+        prompt, response_format = await service.run_async_io(
+            lambda: (
+                structured_memory_prompt(
+                    prompt_snapshot, "memory_flush", _FLUSH_INSTRUCTIONS, _FlushResponse
+                ),
+                structured_output(_FlushResponse),
             )
         )
-        slices, request = await service.run_async_io(
-            partial(
-                _select_flush,
-                namespace,
-                progresses,
-                provider,
+        config = service.generation_config
+
+        def build(pieces: Sequence[EpisodeSlice]) -> LLMRequest:
+            """首批选片和截断重试共用本次固定的输出契约。"""
+            return _request(
                 model,
-                service.generation_config,
                 prompt,
+                _flush_input(namespace, pieces, progresses),
+                config.flush_output_budget_tokens,
+                response_format=response_format,
+                reasoning_effort=config.flush_reasoning_effort,
             )
+
+        slices, request = await service.run_async_io(
+            partial(_select_flush, progresses, provider, config, build)
         )
         records = {
             (progress.episode.id, record.id): record
@@ -461,17 +458,7 @@ async def flush(
                         ),
                     )
 
-                def retry_request(pieces: tuple[EpisodeSlice, ...] = slices) -> LLMRequest:
-                    return _request(
-                        model,
-                        prompt,
-                        _flush_input(namespace, list(pieces), progresses),
-                        service.generation_config.flush_output_budget_tokens,
-                        response_format=structured_output(_FlushResponse),
-                        reasoning_effort=service.generation_config.flush_reasoning_effort,
-                    )
-
-                request = await service.run_async_io(retry_request)
+                request = await service.run_async_io(partial(build, slices))
         known_items = {
             item_id
             for piece in slices
@@ -814,95 +801,80 @@ async def dream(
                 allowed_sources=None if scope is None else scope.allowed_sources,
             )
         )
-        snapshot = await service.run_async_io(
-            lambda: service.store.read_dream_snapshot(
-                namespace, allowed_sources=None if scope is None else scope.allowed_sources
-            )
+        allowed = None if scope is None else scope.allowed_sources
+        read_snapshot = partial(
+            service.store.read_dream_snapshot, namespace, allowed_sources=allowed
         )
-        if not snapshot.observations and not snapshot.changes:
-            return service._observe_generation_result(
-                GenerationResult(
-                    namespace=namespace, stage="dream", status="empty", counts={"blocked": 0}
-                )
-            )
-        prompt = await service.run_async_io(
-            lambda: structured_memory_prompt(
-                prompt_snapshot, "memory_dream", _DREAM_INSTRUCTIONS, _DreamResponse
-            )
-        )
+        snapshot = await service.run_async_io(read_snapshot)
+        prompt: str | None = None
         while True:
-            while True:
-                if not snapshot.observations and not snapshot.changes:
+            if not snapshot.observations and not snapshot.changes:
+                result = GenerationResult(
+                    namespace=namespace,
+                    stage="dream",
+                    status="blocked" if blocked else "empty",
+                    counts={"blocked": blocked},
+                )
+                if blocked:
+                    await service.run_async_io(
+                        partial(service.store.record_generation_result, result)
+                    )
+                return service._observe_generation_result(result)
+            if prompt is None:
+                prompt = await service.run_async_io(
+                    lambda: structured_memory_prompt(
+                        prompt_snapshot, "memory_dream", _DREAM_INSTRUCTIONS, _DreamResponse
+                    )
+                )
+            request, refs, estimated_tokens = await service.run_async_io(
+                partial(_prepare_dream_request, service, snapshot, provider, model, prompt)
+            )
+            if estimated_tokens <= config.dream_input_budget_tokens:
+                break
+            inputs = [
+                *(("observation", item.id) for item in snapshot.observations),
+                *(("change", item.event_id) for item in snapshot.changes),
+            ]
+            if len(inputs) == 1:
+                await before_generation_commit()
+                await _check_sources(scope, snapshot.sources)
+                marked = await service.run_async_io(
+                    partial(
+                        service.store.block_dream,
+                        snapshot,
+                        reason="完整比较材料超过 dreaming 输入预算",
+                        budget=config.dream_input_budget_tokens,
+                        dependency_item_ids=tuple(item.id for item in snapshot.items),
+                    ),
+                    complete_on_cancel=True,
+                )
+                if not marked:
+                    return service._observe_generation_result(
+                        GenerationResult(namespace=namespace, stage="dream", status="conflict")
+                    )
+                blocked += 1
+                raise_if_generation_cancelled()
+                if blocked == 16:
+                    state = await service.ageneration_state(namespace, scope=scope)
                     result = GenerationResult(
                         namespace=namespace,
                         stage="dream",
-                        status="blocked" if blocked else "empty",
+                        status="blocked",
                         counts={"blocked": blocked},
+                        has_more=bool(state.pending_observations or state.pending_changes),
                     )
-                    if blocked:
-                        await service.run_async_io(
-                            partial(service.store.record_generation_result, result)
-                        )
+                    await service.run_async_io(
+                        partial(service.store.record_generation_result, result)
+                    )
                     return service._observe_generation_result(result)
-                request, refs, estimated_tokens = await service.run_async_io(
-                    partial(_prepare_dream_request, service, snapshot, provider, model, prompt)
-                )
-                if estimated_tokens <= config.dream_input_budget_tokens:
-                    break
-                inputs = [
-                    *(("observation", item.id) for item in snapshot.observations),
-                    *(("change", item.event_id) for item in snapshot.changes),
-                ]
-                if len(inputs) == 1:
-                    await before_generation_commit()
-                    await _check_sources(scope, snapshot.sources)
-                    marked = await service.run_async_io(
-                        partial(
-                            service.store.block_dream,
-                            snapshot,
-                            reason="完整比较材料超过 dreaming 输入预算",
-                            budget=config.dream_input_budget_tokens,
-                            dependency_item_ids=tuple(item.id for item in snapshot.items),
-                        ),
-                        complete_on_cancel=True,
-                    )
-                    if not marked:
-                        return service._observe_generation_result(
-                            GenerationResult(namespace=namespace, stage="dream", status="conflict")
-                        )
-                    blocked += 1
-                    raise_if_generation_cancelled()
-                    if blocked == 16:
-                        state = await service.ageneration_state(namespace, scope=scope)
-                        result = GenerationResult(
-                            namespace=namespace,
-                            stage="dream",
-                            status="blocked",
-                            counts={"blocked": blocked},
-                            has_more=bool(state.pending_observations or state.pending_changes),
-                        )
-                        await service.run_async_io(
-                            partial(service.store.record_generation_result, result)
-                        )
-                        return service._observe_generation_result(result)
-                    break
-                selected = inputs[: max(1, len(inputs) // 2)]
-                snapshot = await service.run_async_io(
-                    partial(
-                        service.store.read_dream_snapshot,
-                        namespace,
-                        observation_ids=tuple(
-                            key for kind, key in selected if kind == "observation"
-                        ),
-                        change_ids=tuple(key for kind, key in selected if kind == "change"),
-                        allowed_sources=None if scope is None else scope.allowed_sources,
-                    )
-                )
-            if estimated_tokens <= config.dream_input_budget_tokens:
-                break
+                snapshot = await service.run_async_io(read_snapshot)
+                continue
+            selected = inputs[: len(inputs) // 2]
             snapshot = await service.run_async_io(
-                lambda: service.store.read_dream_snapshot(
-                    namespace, allowed_sources=None if scope is None else scope.allowed_sources
+                partial(
+                    read_snapshot,
+                    observation_ids=tuple(key for kind, key in selected if kind == "observation"),
+                    change_ids=tuple(key for kind, key in selected if kind == "change"),
                 )
             )
         input_ids = tuple(

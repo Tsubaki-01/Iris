@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Concatenate, Protocol, cast
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol, cast
 
 from opentelemetry.trace import INVALID_SPAN, Span
 from opentelemetry.util.types import AttributeValue
@@ -133,6 +133,7 @@ from ..tools.subagent import ChildWaiting, SubagentExecutionOutcome, SubagentPar
 from ..utils.images import save_image
 from ..utils.sources import capture_source_reads
 from ._capture import RunCapture
+from ._cleanup import wait_for_cleanup
 from ._command_lifecycle import (
     ChildCommandTarget,
     CommandLifecycle,
@@ -223,17 +224,6 @@ class _SystemClock:
 
     def now(self) -> datetime:
         return datetime.now(UTC)
-
-
-class _RunnerPublisherRelay:
-    """把 runtime sink 的 publish 调用交给 runner 的故障隔离边界。"""
-
-    def __init__(self, runner: AgentRunner) -> None:
-        self._runner = runner
-
-    def publish(self, fact: LiveFact) -> None:
-        """委托 runner 发布一条 trusted fact。"""
-        self._runner._publish_live_fact(fact)
 
 
 class _MutableCancellationSignal(CancellationSignal):
@@ -362,7 +352,7 @@ class AgentRunner:
         else:
             from .streaming import _RuntimeLiveSink
 
-            self._stream_sink = _RuntimeLiveSink(_RunnerPublisherRelay(self))
+            self._stream_sink = _RuntimeLiveSink(self._publish_live_fact)
         self._active: dict[str, ActiveActivation] = {}
         self._subagent_controller: HarnessSubagentController | None = None
         self._maintenance: MaintenanceAttachment | None = None
@@ -1153,17 +1143,18 @@ class AgentRunner:
             events=events,
         )
 
-    async def _run_start_activation(
+    def _assemble_activation(
         self,
         run: RunRecord,
         *,
+        kind: Literal["start", "resume", "recover"],
         activation_id: str,
         cursor: RuntimeCursor,
         events: _RunEventCollector,
-        steering: RuntimeSteeringPort | None = None,
-        activation_started: asyncio.Event | None = None,
-    ) -> RunResult:
-        """共享 start live 资源注册；保留 managed admission signal 的原有顺序。"""
+        steering: RuntimeSteeringPort | None,
+        projection: RuntimeApprovedToolCall | ToolResult | None = None,
+    ) -> tuple[ActiveActivation, RuntimeActivationInput, StoreRuntimeCommitPort]:
+        """用最新提交的 Run 组装执行资源，并在返回前登记本地所有权。"""
         active = ActiveActivation(
             run_id=run.run_id,
             activation_id=activation_id,
@@ -1189,13 +1180,39 @@ class AgentRunner:
             run_id=run.run_id,
             activation_id=activation_id,
             session_id=run.session_id,
-            kind="start",
+            kind=kind,
+            interaction_projection=(
+                self._stored_interaction_projection(run, cursor)
+                if kind == "recover"
+                else projection
+            ),
             run_input=run.request.input,
             initial_session_message_count=run.initial_session_message_count,
             cursor=cursor,
             options=run.options.runtime,
         )
         self._register(active, run.current_activation_id)
+        return active, activation, port
+
+    async def _run_start_activation(
+        self,
+        run: RunRecord,
+        *,
+        activation_id: str,
+        cursor: RuntimeCursor,
+        events: _RunEventCollector,
+        steering: RuntimeSteeringPort | None = None,
+        activation_started: asyncio.Event | None = None,
+    ) -> RunResult:
+        """共享 start live 资源注册；保留 managed admission signal 的原有顺序。"""
+        active, activation, port = self._assemble_activation(
+            run,
+            kind="start",
+            activation_id=activation_id,
+            cursor=cursor,
+            events=events,
+            steering=steering,
+        )
         if activation_started is not None:
             activation_started.set()
         return await self._run_activation(active, activation=activation, port=port)
@@ -1254,9 +1271,7 @@ class AgentRunner:
         if retried is not None:
             return retried
         normalized_interaction_id = self._required_id(interaction_id)
-        run = self.store.load_run(normalized_run_id)
-        if run is None:
-            raise IrisRunNotFoundError("run 不存在", run_id=normalized_run_id)
+        run = self._load_run_record(normalized_run_id)
         if self._capture is not None:
             await self._capture.register_run(run)
         interaction = self.store.load_interaction(normalized_interaction_id)
@@ -1367,39 +1382,15 @@ class AgentRunner:
             raise IrisRunConflictError("rebound checkpoint cursor 与 waiting checkpoint 不匹配")
         # HITL 领域模型与 runtime 输入模型是两套边界类型，批准分支需要显式转换。
         runtime_projection = _runtime_interaction_projection(projection)
-        active = ActiveActivation(
-            run_id=run.run_id,
-            activation_id=activation_id,
-            signal=_MutableCancellationSignal(),
-            event_collector=events,
-            steering=steering,
-        )
-        port = StoreRuntimeCommitPort(
-            workspace_root=self.runtime.environment.workspace_root,
-            subagent_routes=self._subagent_controller.routes
-            if self._subagent_controller is not None
-            else None,
-            store=self.store,
-            run=begun.run,
-            activation_id=activation_id,
-            cursor=cursor,
-            clock=self._now,
-            event_collector=active.event_collector,
-            interaction_service=self.interaction_service,
-            goal_service=self._goal_service,
-        )
-        activation = RuntimeActivationInput(
-            run_id=run.run_id,
-            activation_id=activation_id,
-            session_id=run.session_id,
+        active, activation, port = self._assemble_activation(
+            begun.run,
             kind="resume",
-            run_input=run.request.input,
-            initial_session_message_count=run.initial_session_message_count,
+            activation_id=activation_id,
             cursor=cursor,
-            options=run.options.runtime,
-            interaction_projection=runtime_projection,
+            events=events,
+            steering=steering,
+            projection=runtime_projection,
         )
-        self._register(active, begun.run.current_activation_id)
         if activation_started is not None:
             activation_started.set()
         return await self._run_activation(active, activation=activation, port=port)
@@ -1566,36 +1557,14 @@ class AgentRunner:
         self.runtime.environment.command_stop_slots.pop(
             (parent_run.run_id, proxy.tool_call_id), None
         )
-        active = ActiveActivation(
-            run_id=parent_run.run_id,
+        active, activation, port = self._assemble_activation(
+            resumed.run,
+            kind="resume",
             activation_id=resumed.activation_id,
-            signal=_MutableCancellationSignal(),
-            event_collector=event_collector,
+            cursor=resumed.cursor,
+            events=event_collector,
             steering=steering,
         )
-        port = StoreRuntimeCommitPort(
-            store=self.store,
-            run=resumed.run,
-            activation_id=resumed.activation_id,
-            cursor=resumed.cursor,
-            clock=self._now,
-            event_collector=event_collector,
-            interaction_service=self.interaction_service,
-            goal_service=self._goal_service,
-            workspace_root=self.runtime.environment.workspace_root,
-            subagent_routes=controller.routes,
-        )
-        activation = RuntimeActivationInput(
-            run_id=parent_run.run_id,
-            activation_id=resumed.activation_id,
-            session_id=parent_run.session_id,
-            kind="resume",
-            run_input=parent_run.request.input,
-            initial_session_message_count=parent_run.initial_session_message_count,
-            cursor=resumed.cursor,
-            options=parent_run.options.runtime,
-        )
-        self._register(active, resumed.activation_id)
         control.close()
         return await self._run_activation(active, activation=activation, port=port)
 
@@ -1628,9 +1597,7 @@ class AgentRunner:
         normalized_reason = "cancel requested" if reason is None else reason.strip()
         if not normalized_reason:
             raise IrisRunStateError("cancellation reason 不能为空")
-        run = self.store.load_run(normalized)
-        if run is None:
-            raise IrisRunNotFoundError("run 不存在", run_id=normalized)
+        run = self._load_run_record(normalized)
         if run.phase is RunPhase.TERMINAL:
             return snapshot_run(run)
         if self._closed:
@@ -1700,9 +1667,7 @@ class AgentRunner:
         retried, cleanup_receipt = await self._retry_command_settlement(normalized)
         if retried is not None:
             return retried
-        before = self.store.load_run(normalized)
-        if before is None:
-            raise IrisRunNotFoundError("run 不存在", run_id=normalized)
+        before = self._load_run_record(normalized)
         if self._capture is not None:
             await self._capture.register_run(before)
         snapshot = self.request_cancel(normalized, reason=reason)
@@ -1759,7 +1724,7 @@ class AgentRunner:
                     await self.recover(
                         normalized, expected_activation_id=current.current_activation_id
                     )
-                return await self._observe_settlement(normalized, settlement_timeout=None)
+                return await self._observe_settlement(normalized)
         except TimeoutError as exc:
             if not budget.expired():
                 raise
@@ -1843,9 +1808,7 @@ class AgentRunner:
             return retried
         if cleanup_receipt is not None:
             stop_receipt = cleanup_receipt
-        run = self.store.load_run(normalized)
-        if run is None:
-            raise IrisRunNotFoundError("run 不存在", run_id=normalized)
+        run = self._load_run_record(normalized)
         if self._capture is not None:
             await self._capture.register_run(run)
         if run.phase is RunPhase.TERMINAL:
@@ -2022,41 +1985,14 @@ class AgentRunner:
             raise IrisRunConflictError("recover rebound checkpoint cursor 已变化")
 
         # --- 5. 绑定新 activation 并继续推进 ---
-        active = ActiveActivation(
-            run_id=run.run_id,
+        active, activation, port = self._assemble_activation(
+            recovered.run,
+            kind="recover",
             activation_id=new_activation_id,
-            signal=_MutableCancellationSignal(),
-            event_collector=recovered_events,
+            cursor=recovered_cursor,
+            events=recovered_events,
             steering=steering,
         )
-        port = StoreRuntimeCommitPort(
-            workspace_root=self.runtime.environment.workspace_root,
-            subagent_routes=self._subagent_controller.routes
-            if self._subagent_controller is not None
-            else None,
-            store=self.store,
-            run=recovered.run,
-            activation_id=new_activation_id,
-            cursor=recovered_cursor,
-            clock=self._now,
-            event_collector=active.event_collector,
-            interaction_service=self.interaction_service,
-            goal_service=self._goal_service,
-        )
-        activation = RuntimeActivationInput(
-            run_id=run.run_id,
-            activation_id=new_activation_id,
-            session_id=run.session_id,
-            kind="recover",
-            interaction_projection=self._stored_interaction_projection(
-                recovered.run, recovered_cursor
-            ),
-            run_input=run.request.input,
-            initial_session_message_count=run.initial_session_message_count,
-            cursor=recovered_cursor,
-            options=run.options.runtime,
-        )
-        self._register(active, recovered.run.current_activation_id)
         if activation_started is not None:
             activation_started.set()
         return await self._run_activation(active, activation=activation, port=port)
@@ -2101,26 +2037,41 @@ class AgentRunner:
         checkpoint: RunCheckpoint,
     ) -> RuntimeCursor:
         """验证 safe/outcome-ready recovery 的交叉 durable facts。"""
+        return self._decode_checkpoint(run, checkpoint, phase="active")
+
+    def _decode_checkpoint(
+        self, run: RunRecord, checkpoint: RunCheckpoint, *, phase: Literal["active", "waiting"]
+    ) -> RuntimeCursor:
+        """核对持久事实，按当前阶段检查绑定并解析游标。"""
         session_revision = self.store.load_session_revision(run.session_id)
         if (
             checkpoint.run_id != run.run_id
             or checkpoint.sequence != run.checkpoint_sequence
-            or checkpoint.activation_id != run.current_activation_id
+            or (phase == "active" and checkpoint.activation_id != run.current_activation_id)
+            or (phase == "waiting" and checkpoint.resumability is not CheckpointResumability.SAFE)
             or checkpoint.session_revision != session_revision
             or checkpoint.model_steps_reserved != run.usage.model_steps_reserved
             or checkpoint.model_steps_committed != run.usage.model_steps_committed
         ):
             raise IrisRunRecoveryError(
-                "active checkpoint 与 durable run/session facts 不匹配",
+                f"{phase} checkpoint 与 durable run/session facts 不匹配",
                 run_id=run.run_id,
             )
         try:
             return RuntimeCursor.model_validate(checkpoint.engine_cursor)
         except (TypeError, ValueError) as exc:
             raise IrisRunRecoveryError(
-                "active checkpoint cursor 无法恢复",
+                f"{phase} checkpoint cursor 无法恢复",
                 run_id=run.run_id,
             ) from exc
+
+    def _claimed_call_ids(self, active: ActiveActivation) -> Iterator[str]:
+        """仅枚举属于本次 activation 的未结算调用。"""
+        for record in self.store.list_tool_calls(active.run_id):
+            if record.phase is ToolCallPhase.CLAIMED and (
+                record.claim_activation_id == active.activation_id
+            ):
+                yield record.tool_call_id
 
     def _interrupt_active(
         self,
@@ -2135,29 +2086,19 @@ class AgentRunner:
             active.signal.request()
         # 已有 claim 说明工具 effect 可能正在发出，硬中断会让结果彻底不可证明；
         # 此时只留下 cooperative signal，让 runtime 自己走到可提交的边界。
-        claimed = any(
-            record.phase is ToolCallPhase.CLAIMED
-            and record.claim_activation_id == active.activation_id
-            for record in self.store.list_tool_calls(active.run_id)
-        )
+        claimed = next(self._claimed_call_ids(active), None)
         task = active.task
-        if claimed or task is None or task.done():
+        if claimed is not None or task is None or task.done():
             return
         # deadline timer 可能来自其它线程的 loop，取消必须切回 task 所属 loop 执行。
         task.get_loop().call_soon_threadsafe(task.cancel)
 
-    async def _observe_settlement(
-        self,
-        run_id: str,
-        *,
-        settlement_timeout: float | None,
-    ) -> RunResult:
+    async def _observe_settlement(self, run_id: str) -> RunResult:
         """优先等待本地 settlement，并以纯读取覆盖跨进程 run。
 
         本进程持有 activation 时等待 ``settled`` 事件，否则退化为轮询 store，这样同一方法
         既能服务本地 run，也能观察其它进程正在推进的 run。"""
-        loop = asyncio.get_running_loop()
-        deadline = None if settlement_timeout is None else loop.time() + settlement_timeout
+        interval = 0.05
         while True:
             result = self.store.load_result(run_id)
             if result is not None and result.run.phase is RunPhase.TERMINAL:
@@ -2166,14 +2107,6 @@ class AgentRunner:
             if pending is not None and pending.attempt is not None:
                 await asyncio.shield(pending.attempt)
                 continue
-            remaining = None if deadline is None else deadline - loop.time()
-            if remaining is not None and remaining <= 0:
-                raise IrisRunObservationTimeoutError(
-                    "等待 run cancellation settlement 超时",
-                    run_id=run_id,
-                )
-            # 即使有本地 settled 事件也保持有界等待，跨进程 settlement 只能靠重新读取发现。
-            interval = 0.05 if remaining is None else min(0.05, remaining)
             active = self._active.get(run_id)
             if active is None:
                 await asyncio.sleep(interval)
@@ -2195,26 +2128,7 @@ class AgentRunner:
         该 interaction 对应的 tool call 上，并且 durable tool call 记录仍是 prepared。
         人工决定一旦被投影就会真实执行工具，因此必须先确认要执行的正是被批准的那一次调用。
         """
-        session_revision = self.store.load_session_revision(run.session_id)
-        if (
-            checkpoint.run_id != run.run_id
-            or checkpoint.sequence != run.checkpoint_sequence
-            or checkpoint.session_revision != session_revision
-            or checkpoint.model_steps_reserved != run.usage.model_steps_reserved
-            or checkpoint.model_steps_committed != run.usage.model_steps_committed
-            or checkpoint.resumability is not CheckpointResumability.SAFE
-        ):
-            raise IrisRunRecoveryError(
-                "waiting checkpoint 与 durable run/session facts 不匹配",
-                run_id=run.run_id,
-            )
-        try:
-            cursor = RuntimeCursor.model_validate(checkpoint.engine_cursor)
-        except (TypeError, ValueError) as exc:
-            raise IrisRunRecoveryError(
-                "waiting checkpoint cursor 无法恢复",
-                run_id=run.run_id,
-            ) from exc
+        cursor = self._decode_checkpoint(run, checkpoint, phase="waiting")
         if cursor.position != "tool_batch" or cursor.next_tool_index >= len(cursor.tool_calls):
             raise IrisRunRecoveryError(
                 "waiting checkpoint cursor 不在可恢复 interaction 位置",
@@ -2354,32 +2268,20 @@ class AgentRunner:
                     or self._event_collector(durable_event_callback),
                     steering=steering,
                 )
-        stop_reason: RunStopReason | None = None
-        close_reason: str | None = None
         if run.cancellation_requested_at is not None:
             stop_reason = RunStopReason.CANCELLED
-            close_reason = "cancelled"
         else:
             expiry = (
                 interaction.expires_at
                 if interaction.status is InteractionStatus.PENDING and not child_owned
                 else None
             )
-            if deadline is not None and expiry is not None and now >= deadline and now >= expiry:
-                stop_reason = (
-                    RunStopReason.DEADLINE_EXCEEDED
-                    if deadline <= expiry
-                    else RunStopReason.INTERACTION_EXPIRED
-                )
-                close_reason = stop_reason.value
-            elif deadline is not None and now >= deadline:
+            if deadline is not None and now >= deadline and (expiry is None or deadline <= expiry):
                 stop_reason = RunStopReason.DEADLINE_EXCEEDED
-                close_reason = "deadline_exceeded"
             elif expiry is not None and now >= expiry:
                 stop_reason = RunStopReason.INTERACTION_EXPIRED
-                close_reason = "interaction_expired"
-        if stop_reason is None:
-            return None
+            else:
+                return None
         event_cursor = run.last_event_sequence
         if activation_started is not None:
             activation_started.set()
@@ -2388,7 +2290,7 @@ class AgentRunner:
             run,
             activation_id=None,
             stop_reason=stop_reason,
-            interaction_close_reason=close_reason,
+            interaction_close_reason=stop_reason.value,
             events=events,
             receipt=stop_receipt,
         )
@@ -2406,12 +2308,16 @@ class AgentRunner:
         """返回已采用配置的隔离副本，不回读 YAML、模板或目录。"""
         return deepcopy(self._configuration)
 
+    def _load_run_record(self, normalized_run_id: str, *, raw_id: str | None = None) -> RunRecord:
+        """点查必须存在的 Run，公开查询保留调用方传入的原始标识。"""
+        record = self.store.load_run(normalized_run_id)
+        if record is None:
+            raise IrisRunNotFoundError("run 不存在", run_id=raw_id or normalized_run_id)
+        return record
+
     def get_run(self, run_id: str) -> RunSnapshot:
         """读取一个 logical run 的 durable snapshot。"""
-        record = self.store.load_run(self._required_id(run_id))
-        if record is None:
-            raise IrisRunNotFoundError("run 不存在", run_id=run_id)
-        return snapshot_run(record)
+        return snapshot_run(self._load_run_record(self._required_id(run_id), raw_id=run_id))
 
     def list_sessions(self, *, after: SessionCursor | None = None, limit: int = 50) -> SessionPage:
         """委托 exact store 分页发现根会话，不创建草稿或运行。"""
@@ -2503,8 +2409,7 @@ class AgentRunner:
     def get_result(self, run_id: str) -> RunResult | None:
         """读取 waiting/terminal durable result；active run 返回 ``None``。"""
         normalized = self._required_id(run_id)
-        if self.store.load_run(normalized) is None:
-            raise IrisRunNotFoundError("run 不存在", run_id=run_id)
+        self._load_run_record(normalized, raw_id=run_id)
         return self.store.load_result(normalized)
 
     def list_tool_calls(self, run_id: str) -> list[RunToolCallRecord]:
@@ -2739,17 +2644,12 @@ class AgentRunner:
                                 ),
                             )
                         )
-                        while not cleanup.done():
-                            try:
-                                await asyncio.shield(cleanup)
-                            except asyncio.CancelledError:
-                                continue
-                        cleanup.result()
+                        await wait_for_cleanup(cleanup)
                         raise
-                    await self._finish_cancelled_task(active, port)
+                    await self._finish_cancelled_task(active)
                 except IrisCommandCleanupError as exc:
                     if active.run_id not in self._command_lifecycle.pending:
-                        await self._finish_unexpected(active, exc, port, initial_cleanup_error=exc)
+                        await self._finish_unexpected(active, exc, initial_cleanup_error=exc)
                     raise
                 except (
                     IrisRunConflictError,
@@ -2761,7 +2661,7 @@ class AgentRunner:
                     # lifecycle 一致性错误说明 durable 事实已不可信，不再尝试写入 terminal。
                     raise
                 except Exception as exc:
-                    await self._finish_unexpected(active, exc, port)
+                    await self._finish_unexpected(active, exc)
             # --- 3. 收口 live resources 并投递事件 ---
             finally:
                 # 先 revoke 再释放资源，阻止迟到的 child 继续写入本 activation 的事实。
@@ -2835,7 +2735,6 @@ class AgentRunner:
     async def _finish_cancelled_task(
         self,
         active: ActiveActivation,
-        port: StoreRuntimeCommitPort,
         *,
         model_failure_usage: TokenUsage | None = None,
         initial_cleanup_error: IrisCommandCleanupError | None = None,
@@ -2850,19 +2749,14 @@ class AgentRunner:
         if current.phase is RunPhase.TERMINAL:
             return
         # 未提交的 claim 意味着 effect 不可证明，必须 fail closed 为 outcome unknown。
-        claimed = [
-            record
-            for record in self.store.list_tool_calls(active.run_id)
-            if record.phase is ToolCallPhase.CLAIMED
-            and record.claim_activation_id == active.activation_id
-        ]
+        claimed = list(self._claimed_call_ids(active))
         if claimed:
             stop_reason = RunStopReason.OUTCOME_UNKNOWN
             error = RunErrorInfo(
                 code="TOOL_OUTCOME_UNKNOWN",
                 message="工具 claim 后 activation 被中断，effect 结果不可证明",
                 source="tool",
-                details={"tool_call_ids": [record.tool_call_id for record in claimed]},
+                details={"tool_call_ids": claimed},
             )
         elif active.signal.deadline_requested:
             stop_reason = RunStopReason.DEADLINE_EXCEEDED
@@ -2917,7 +2811,6 @@ class AgentRunner:
         }:
             await self._finish_cancelled_task(
                 active,
-                port,
                 model_failure_usage=result.model_failure_usage,
                 initial_cleanup_error=result.cleanup_error,
                 receipt=result.stop_receipt,
@@ -2951,21 +2844,14 @@ class AgentRunner:
         self,
         active: ActiveActivation,
         error: Exception,
-        port: StoreRuntimeCommitPort,
         *,
         initial_cleanup_error: IrisCommandCleanupError | None = None,
     ) -> None:
         """把 engine 的未预期异常结算为 failed 或 outcome unknown。"""
-        del port  # settlement 走 runner 自己的 finish_run，不复用已收口的 activation port。
         current = self.store.load_run(active.run_id)
         if current is None or current.phase is not RunPhase.ACTIVE:
             raise error
-        claimed = [
-            record
-            for record in self.store.list_tool_calls(active.run_id)
-            if record.phase is ToolCallPhase.CLAIMED
-            and record.claim_activation_id == active.activation_id
-        ]
+        claimed = list(self._claimed_call_ids(active))
         if claimed:
             stop_reason = RunStopReason.OUTCOME_UNKNOWN
             run_error = RunErrorInfo(
@@ -2973,7 +2859,7 @@ class AgentRunner:
                 message="工具 claim 后发生意外异常，effect 结果不可证明",
                 source="tool",
                 details={
-                    "tool_call_ids": [record.tool_call_id for record in claimed],
+                    "tool_call_ids": claimed,
                     "cause": str(error) or type(error).__name__,
                 },
             )
@@ -3114,10 +3000,6 @@ class AgentRunner:
             await self._hook_lifecycle.join_finished(run.run_id)
         await self._deliver_events(pending.events.take_pending_events())
         return result
-
-    def _take_settlement_receipt(self, run_id: str) -> CommandStopReceipt | None:
-        """从本次 child 结算取得父调用所需的停止事实。"""
-        return self._command_lifecycle.take_settlement_receipt(run_id)
 
     async def _command_deadline_due(self, run_id: str) -> None:
         """timer 只影响目标 run，WAITING 也有异步结算 owner。"""

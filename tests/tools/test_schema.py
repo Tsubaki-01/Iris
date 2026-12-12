@@ -4,11 +4,19 @@ from pathlib import Path
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from iris.exceptions import IrisToolValidationError
 from iris.message import ToolUseBlock
-from iris.tools import CallableTool, ToolExecutionContext, ToolExecutor, ToolRegistry
+from iris.tools import (
+    CallableTool,
+    EditFileInput,
+    ToolDefinition,
+    ToolErrorInfo,
+    ToolExecutionContext,
+    ToolExecutor,
+    ToolRegistry,
+)
 
 
 class SearchQuery(BaseModel):
@@ -17,6 +25,21 @@ class SearchQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1)
+
+
+def test_tool_text_constraints_preserve_meaningful_whitespace() -> None:
+    """描述必须含正文，错误信息和替换目标只要求非空。"""
+    schema = {"type": "object"}
+    with pytest.raises(ValidationError):
+        ToolDefinition(name="test", description=" \t", input_schema=schema)
+    tool = ToolDefinition(name="test", description=" foo ", input_schema=schema)
+    assert tool.description == " foo "
+    for code, message in [("", "error"), ("ERROR", "")]:
+        with pytest.raises(ValidationError):
+            ToolErrorInfo(code=code, message=message)
+    with pytest.raises(ValidationError):
+        EditFileInput(file_path="a", old_string="", new_string="new")
+    assert EditFileInput(file_path="a", old_string=" ", new_string="").old_string == " "
 
 
 def test_fixed_tuple_schema_describes_each_position() -> None:

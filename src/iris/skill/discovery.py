@@ -11,7 +11,6 @@ from ..exceptions import (
     IrisSkillPathError,
 )
 from ..tools.permissions import WorkspacePolicy
-from ._paths import is_resolved_within
 from .frontmatter import parse_frontmatter, split_frontmatter
 from .models import (
     _NAME_RE,
@@ -21,7 +20,6 @@ from .models import (
     SkillDiscoveryResult,
     SkillMetadata,
     SkillScope,
-    _normalize_description,
 )
 
 
@@ -44,7 +42,7 @@ def resolve_skills_root(
     candidate = raw_path if raw_path.is_absolute() else resolved_workspace / raw_path
     resolved = candidate.resolve(strict=False)
     is_contained = (
-        is_resolved_within(resolved, resolved_workspace)
+        resolved.is_relative_to(resolved_workspace)
         if policy is None
         else policy.is_within_workspace(resolved, resolved_workspace)
     )
@@ -60,7 +58,7 @@ def resolve_skills_root(
 def discover_skills(options: SkillDiscoveryOptions) -> SkillDiscoveryResult:
     """按 roots 声明顺序发现、归并并稳定排序 Skill。"""
     workspace_root = options.workspace_root.resolve(strict=False)
-    scanned: list[tuple[int, list[SkillMetadata]]] = []
+    scanned: list[list[SkillMetadata]] = []
     diagnostics: list[SkillDiagnostic] = []
 
     for root_index, (scope, root) in enumerate(options.roots):
@@ -75,12 +73,11 @@ def discover_skills(options: SkillDiscoveryOptions) -> SkillDiscoveryResult:
             root_index=root_index,
             max_description_chars=options.max_description_chars,
         )
-        scanned.append((root_index, skills))
+        scanned.append(skills)
         diagnostics.extend(root_diagnostics)
 
     winners, collision_diagnostics = _merge_by_priority(scanned)
     diagnostics.extend(collision_diagnostics)
-    winners.sort(key=lambda skill: (skill.root_index, skill.name))
     return SkillDiscoveryResult(
         skills=tuple(winners),
         diagnostics=tuple(diagnostics),
@@ -96,17 +93,15 @@ def _scan_root(
     max_description_chars: int,
 ) -> tuple[list[SkillMetadata], list[SkillDiagnostic]]:
     """扫描单个 root，并把单条 Skill 错误降级为诊断。"""
-    resolved_root = root
     try:
-        if not resolved_root.is_dir():
-            return [], [_root_missing_diagnostic(resolved_root, scope, root_index)]
-        candidates = sorted(resolved_root.iterdir(), key=lambda path: path.name)
+        if not root.is_dir():
+            return [], [_root_missing_diagnostic(root, scope, root_index)]
+        candidates = sorted(root.iterdir(), key=lambda path: path.name)
     except OSError:
-        return [], [_root_missing_diagnostic(resolved_root, scope, root_index)]
+        return [], [_root_missing_diagnostic(root, scope, root_index)]
 
     skills: list[SkillMetadata] = []
     diagnostics: list[SkillDiagnostic] = []
-    resolved_workspace = workspace_root
 
     for candidate in candidates:
         if candidate.name.startswith("."):
@@ -140,8 +135,8 @@ def _scan_root(
         try:
             _require_containment(
                 resolved_candidate,
-                boundary=resolved_root,
-                workspace_root=resolved_workspace,
+                boundary=root,
+                workspace_root=workspace_root,
             )
         except IrisSkillPathError as exc:
             diagnostics.append(_invalid_skill_diagnostic(exc, candidate))
@@ -176,9 +171,9 @@ def _scan_root(
             metadata = _load_skill(
                 candidate,
                 skill_file=skill_file,
-                workspace_root=resolved_workspace,
+                workspace_root=workspace_root,
                 scope=scope,
-                root=resolved_root,
+                root=root,
                 root_index=root_index,
                 max_description_chars=max_description_chars,
             )
@@ -223,15 +218,13 @@ def _load_skill(
     max_description_chars: int,
 ) -> SkillMetadata:
     """严格加载单个 Skill 目录并构造不含正文的元数据。"""
-    resolved_workspace = workspace_root
-    resolved_root = root
     resolved_skill_dir = skill_dir.resolve(strict=False)
 
     resolved_skill_file = skill_file.resolve(strict=False)
     _require_containment(
         resolved_skill_file,
-        boundary=resolved_root,
-        workspace_root=resolved_workspace,
+        boundary=root,
+        workspace_root=workspace_root,
     )
     try:
         is_file = resolved_skill_file.is_file()
@@ -257,61 +250,50 @@ def _load_skill(
         ) from exc
 
     try:
-        frontmatter_text, _body = split_frontmatter(text)
+        frontmatter_text, _ = split_frontmatter(text)
         frontmatter = parse_frontmatter(frontmatter_text)
     except IrisSkillFormatError as exc:
         context = {**exc.context, "path": str(resolved_skill_file)}
         raise IrisSkillFormatError(exc.message, **context) from exc
 
     raw_description = frontmatter.get("description")
-    if not isinstance(raw_description, str):
+    description = raw_description.strip() if isinstance(raw_description, str) else ""
+    if not description:
         raise IrisSkillFormatError(
             "Skill description 必须是非空字符串",
             path=str(resolved_skill_file),
             field="description",
         )
-    try:
-        description, description_truncated = _normalize_description(
-            raw_description,
-            max_description_chars,
-        )
-    except ValueError as exc:
-        raise IrisSkillFormatError(
-            "Skill description 必须是非空字符串",
-            path=str(resolved_skill_file),
-            field="description",
-        ) from exc
 
     raw_name = frontmatter.get("name")
     declared_name = None if raw_name is None else str(raw_name)
     extra_frontmatter = {
         key: value for key, value in frontmatter.items() if key not in {"name", "description"}
     }
-    del _body
 
     return SkillMetadata.model_construct(
         name=skill_dir.name,
-        description=description,
+        description=description[:max_description_chars],
         scope=scope,
         skill_file=resolved_skill_file,
         root_dir=resolved_skill_dir,
-        relative_skill_file=resolved_skill_file.relative_to(resolved_workspace).as_posix(),
+        relative_skill_file=resolved_skill_file.relative_to(workspace_root).as_posix(),
         root_index=root_index,
-        description_truncated=description_truncated,
+        description_truncated=len(description) > max_description_chars,
         declared_name=declared_name,
         extra_frontmatter=extra_frontmatter,
     )
 
 
 def _merge_by_priority(
-    scanned: Sequence[tuple[int, list[SkillMetadata]]],
+    scanned: Sequence[list[SkillMetadata]],
 ) -> tuple[list[SkillMetadata], list[SkillDiagnostic]]:
     """按 root_index first-wins 归并并诊断真实同名冲突。"""
     winners: dict[str, SkillMetadata] = {}
     diagnostics: list[SkillDiagnostic] = []
 
-    for _, skills in sorted(scanned, key=lambda item: item[0]):
-        for skill in sorted(skills, key=lambda item: item.name):
+    for skills in scanned:
+        for skill in skills:
             winner = winners.get(skill.name)
             if winner is None:
                 winners[skill.name] = skill
@@ -341,7 +323,7 @@ def _require_containment(
     boundary: Path,
     workspace_root: Path,
 ) -> None:
-    if not is_resolved_within(path, boundary):
+    if not path.is_relative_to(boundary):
         raise IrisSkillPathError(
             "Skill 路径不在允许的目录内",
             path=str(path),

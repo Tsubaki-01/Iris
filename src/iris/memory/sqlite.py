@@ -60,6 +60,19 @@ from .models import (
 
 PublicationT = TypeVar("PublicationT")
 
+_DERIVED_INPUTS = (
+    ("memory_observations", "observation", "id"),
+    ("memory_dream_changes", "change", "event_id"),
+)
+
+_HISTORICAL_EVIDENCE = (
+    "AND json_extract(e.value,'$.kind')=? "
+    "AND json_extract(e.value,'$.source_id')=? "
+    "AND json_extract(e.value,'$.record_id') IS ? "
+    "AND (?='event' OR (json_extract(e.value,'$.start')<? "
+    "AND json_extract(e.value,'$.end')>?))"
+)
+
 
 class SQLiteMemoryStore:
     """保留 FTS 读取面、使用 schema v7 的本地记忆存储。"""
@@ -247,7 +260,7 @@ class SQLiteMemoryStore:
             current = self._fetch_item(connection, item_id, namespace, include_deleted=False)
             if current is None:
                 raise IrisMemoryError("记忆条目不存在", item_id=item_id)
-            if not updates or all(getattr(current, key) == value for key, value in updates.items()):
+            if all(getattr(current, key) == value for key, value in updates.items()):
                 return current
             if "evidence" in updates:
                 self._validate_evidence(connection, namespace, updates["evidence"])
@@ -288,23 +301,20 @@ class SQLiteMemoryStore:
 
     def get_item(self, item_id: str, namespaces: Sequence[str]) -> MemoryItem | None:
         """在联合 namespace 范围内读取指定活跃条目。"""
-        try:
-            with self._connection() as connection:
-                clause, params = _namespaces_clause(namespaces)
-                row = connection.execute(
-                    f"SELECT * FROM memory_items WHERE id = ? AND {clause} AND status = ?",
-                    [item_id, *params, MemoryItemStatus.ACTIVE.value],
-                ).fetchone()
-                return None if row is None else _row_to_item(row)
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory item 读取失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            clause, params = _item_filter(namespaces)
+            row = connection.execute(
+                f"SELECT i.* FROM memory_items i WHERE i.id = ? AND {clause}",
+                [item_id, *params],
+            ).fetchone()
+            return None if row is None else _row_to_item(row)
 
     def search(self, query: MemorySearchQuery, namespaces: Sequence[str]) -> MemorySearchResponse:
         """在允许范围内用完整词法检索，并以多读一条判断剩余候选。"""
         terms = tokenize_text(query.query)
         if not namespaces or not terms:
             return MemorySearchResponse((), False)
-        clause, params = _query_clause(query, namespaces, item_alias="i")
+        clause, params = _item_filter(namespaces, query.categories, query.kinds)
         sql = f"""
             SELECT i.*, bm25(memory_items_fts) AS rank
             FROM memory_items_fts
@@ -313,14 +323,11 @@ class SQLiteMemoryStore:
             ORDER BY rank ASC, i.updated_at DESC, i.id DESC
             LIMIT ?
         """
-        try:
-            with self._connection() as connection:
-                rows = connection.execute(
-                    sql,
-                    [prepare_fts_query(terms, query.required_terms), *params, query.limit + 1],
-                ).fetchall()
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory 搜索失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            rows = connection.execute(
+                sql,
+                [prepare_fts_query(terms, query.required_terms), *params, query.limit + 1],
+            ).fetchall()
         query_terms = frozenset(terms)
         hits: list[MemorySearchHit] = []
         for row in rows[: query.limit]:
@@ -335,55 +342,43 @@ class SQLiteMemoryStore:
 
     def read_namespace_state(self, namespace: str) -> MemoryNamespaceState:
         """读取 namespace 的当前条目与完整投影版本。"""
-        try:
-            with self._connection() as connection:
-                return self._read_namespace_state(connection, namespace)
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory 版本读取失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            return self._read_namespace_state(connection, namespace)
 
     def read_namespace_snapshot(self, namespace: str) -> MemoryNamespaceSnapshot:
         """在同一读事务内取得完整 active 正式条目及其版本。"""
-        try:
-            with self._connection() as connection:
-                connection.execute("BEGIN")
-                return self._read_namespace_snapshot(connection, namespace)
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory 快照读取失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            return self._read_namespace_snapshot(connection, namespace)
 
     def publish_projection(
         self, namespace: str, publish: Callable[[MemoryNamespaceSnapshot], None]
     ) -> MemoryNamespaceState:
         """在短写事务内现读并发布全部正文，成功后推进投影版本。"""
-        try:
-            with self._connection() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                snapshot = self._read_namespace_snapshot(connection, namespace)
-                publish(snapshot)
-                revision = snapshot.state.item_revision
-                connection.execute(
-                    """
-                    INSERT INTO memory_namespace_state
-                        (namespace, item_revision, projection_revision)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(namespace) DO UPDATE SET
-                        projection_revision = excluded.projection_revision
-                    """,
-                    (namespace, revision, revision),
-                )
-                return MemoryNamespaceState(namespace, revision, revision)
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory 正文发布失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            snapshot = self._read_namespace_snapshot(connection, namespace)
+            publish(snapshot)
+            revision = snapshot.state.item_revision
+            connection.execute(
+                """
+                INSERT INTO memory_namespace_state
+                    (namespace, item_revision, projection_revision)
+                VALUES (?, ?, ?)
+                ON CONFLICT(namespace) DO UPDATE SET
+                    projection_revision = excluded.projection_revision
+                """,
+                (namespace, revision, revision),
+            )
+            return MemoryNamespaceState(namespace, revision, revision)
 
     def publish_overview(  # noqa: UP047
         self, namespace: str, publish: Callable[[MemoryNamespaceState], PublicationT]
     ) -> PublicationT:
         """串行化完整概览文件的版本比较与发布，不覆盖模型调用。"""
-        try:
-            with self._connection() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                return publish(self._read_namespace_state(connection, namespace))
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory 概览发布失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return publish(self._read_namespace_state(connection, namespace))
 
     def list_items(
         self,
@@ -395,26 +390,15 @@ class SQLiteMemoryStore:
         kinds: Sequence[MemoryItemKind] | None = None,
     ) -> list[MemoryItem]:
         """列出指定 namespace 下的长期记忆条目。"""
-        clause, params = _namespaces_clause(namespaces)
-        sql = f"SELECT * FROM memory_items WHERE {clause}"
-        if not include_deleted:
-            sql += " AND status = ?"
-            params.append(MemoryItemStatus.ACTIVE.value)
-        if categories:
-            sql += f" AND category IN ({_placeholders(categories)})"
-            params.extend(category.value for category in categories)
-        if kinds:
-            sql += f" AND kind IN ({_placeholders(kinds)})"
-            params.extend(kind.value for kind in kinds)
-        sql += " ORDER BY updated_at DESC, id DESC"
+        clause, params = _item_filter(
+            namespaces, categories, kinds, include_deleted=include_deleted
+        )
+        sql = f"SELECT i.* FROM memory_items i WHERE {clause} ORDER BY i.updated_at DESC, i.id DESC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(_validated_list_limit(limit))
-        try:
-            with self._connection() as connection:
-                rows = connection.execute(sql, params).fetchall()
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory item 列表读取失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            rows = connection.execute(sql, params).fetchall()
         return [_row_to_item(row) for row in rows]
 
     def list_events(
@@ -426,18 +410,15 @@ class SQLiteMemoryStore:
     ) -> list[MemoryEvent]:
         """列出指定 namespace 下的审计事件。"""
         safe_limit = _validated_list_limit(limit)
-        clause, params = _namespace_clause(namespace)
-        sql = f"SELECT * FROM memory_events WHERE {clause}"
+        params: list[Any] = [namespace]
+        sql = "SELECT * FROM memory_events WHERE namespace = ?"
         if item_id is not None:
             sql += " AND item_id = ?"
             params.append(item_id)
         sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(safe_limit)
-        try:
-            with self._connection() as connection:
-                rows = connection.execute(sql, params).fetchall()
-        except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory event 列表读取失败", path=str(self.path)) from exc
+        with self._connection() as connection:
+            rows = connection.execute(sql, params).fetchall()
         return [_row_to_event(row) for row in rows]
 
     def get_episode(self, episode_id: str, namespace: str) -> MemoryEpisode | None:
@@ -866,6 +847,7 @@ class SQLiteMemoryStore:
         allowed_sources: frozenset[tuple[str, str]] | None = None,
     ) -> DreamSnapshot:
         """同一连接读取固定输入、目标、已知关联、相关 tombstone 和纠正。"""
+        limit = _validated_list_limit(limit)
         with self._connection() as connection:
             connection.execute("BEGIN")
             revision = self._read_namespace_state(connection, namespace).item_revision
@@ -900,60 +882,37 @@ class SQLiteMemoryStore:
             # 原文已被某个条目使用时，其当前条目与历史处理结果都属于必要上下文。
             for observation in observations:
                 for evidence in observation.evidence:
+                    evidence_params = (
+                        namespace,
+                        evidence.kind,
+                        evidence.source_id,
+                        evidence.record_id,
+                        evidence.kind,
+                        evidence.end,
+                        evidence.start,
+                    )
                     rows = connection.execute(
                         "SELECT i.id FROM memory_item_evidence e JOIN "
                         "memory_items i ON i.id=e.item_id WHERE "
                         "i.namespace=? AND e.kind=? AND e.source_id=? AND "
                         "e.record_id IS ? AND (?='event' OR (e.start<? AND e.end>?))",
-                        (
-                            namespace,
-                            evidence.kind,
-                            evidence.source_id,
-                            evidence.record_id,
-                            evidence.kind,
-                            evidence.end,
-                            evidence.start,
-                        ),
+                        evidence_params,
                     ).fetchall()
                     target_ids.update(row["id"] for row in rows)
                     historical = connection.execute(
                         "SELECT DISTINCT o.item_id FROM memory_observations o, "
                         "json_each(o.payload,'$.evidence') e WHERE o.namespace=? "
                         "AND o.status='processed' AND o.item_id IS NOT NULL "
-                        "AND json_extract(e.value,'$.kind')=? "
-                        "AND json_extract(e.value,'$.source_id')=? "
-                        "AND json_extract(e.value,'$.record_id') IS ? "
-                        "AND (?='event' OR (json_extract(e.value,'$.start')<? "
-                        "AND json_extract(e.value,'$.end')>?))",
-                        (
-                            namespace,
-                            evidence.kind,
-                            evidence.source_id,
-                            evidence.record_id,
-                            evidence.kind,
-                            evidence.end,
-                            evidence.start,
-                        ),
+                        + _HISTORICAL_EVIDENCE,
+                        evidence_params,
                     ).fetchall()
                     target_ids.update(row["item_id"] for row in historical)
                     # 直接写入也可能曾使用原文，不能只依赖当前支持集合。
                     historical_events = connection.execute(
                         "SELECT DISTINCT h.item_id FROM memory_events h, "
                         "json_each(h.payload,'$.after.evidence') e WHERE h.namespace=? "
-                        "AND h.item_id IS NOT NULL AND json_extract(e.value,'$.kind')=? "
-                        "AND json_extract(e.value,'$.source_id')=? "
-                        "AND json_extract(e.value,'$.record_id') IS ? "
-                        "AND (?='event' OR (json_extract(e.value,'$.start')<? "
-                        "AND json_extract(e.value,'$.end')>?))",
-                        (
-                            namespace,
-                            evidence.kind,
-                            evidence.source_id,
-                            evidence.record_id,
-                            evidence.kind,
-                            evidence.end,
-                            evidence.start,
-                        ),
+                        "AND h.item_id IS NOT NULL " + _HISTORICAL_EVIDENCE,
+                        evidence_params,
                     ).fetchall()
                     target_ids.update(row["item_id"] for row in historical_events)
             # 显式写入也要找到相似知识，不能只给 Dream 看它自己。
@@ -976,20 +935,18 @@ class SQLiteMemoryStore:
                     target_ids.update(row["id"] for row in rows)
             related_items = self._fetch_items(connection, namespace, target_ids)
             # 历史整理结果仍指向旧条目；合并后的 keeper 必须同包读取。
-            frontier = {
-                item.superseded_by
-                for item in related_items
-                if item.superseded_by is not None and item.superseded_by not in target_ids
-            }
-            while frontier:
-                target_ids.update(frontier)
-                keepers = self._fetch_items(connection, namespace, frontier)
-                related_items.extend(keepers)
+            batch = related_items
+            while batch:
                 frontier = {
                     item.superseded_by
-                    for item in keepers
+                    for item in batch
                     if item.superseded_by is not None and item.superseded_by not in target_ids
                 }
+                if not frontier:
+                    break
+                target_ids.update(frontier)
+                batch = self._fetch_items(connection, namespace, frontier)
+                related_items.extend(batch)
             items = tuple(related_items)
             # 当前支持、最近显式纠正和未处理的 blocked 纠正是必要材料。
             event_ids = {change.event_id for change in changes}
@@ -1169,10 +1126,7 @@ class SQLiteMemoryStore:
     ) -> bool:
         """先用短列找预算变化候选，有范围时再沿既有来源关系判断资格。"""
         with self._connection() as connection:
-            for table, kind, column in (
-                ("memory_observations", "observation", "id"),
-                ("memory_dream_changes", "change", "event_id"),
-            ):
+            for table, kind, column in _DERIVED_INPUTS:
                 restriction, params = source_filter(kind, table, column, allowed_sources)
                 row = connection.execute(
                     (SOURCE_CTE if allowed_sources is not None else "")
@@ -1194,12 +1148,7 @@ class SQLiteMemoryStore:
         """预算改变或调用方显式要求时，重新开放对应受阻输入。"""
         with self._connection() as connection:
             changed = 0
-            for table in ("memory_observations", "memory_dream_changes"):
-                kind, column = (
-                    ("observation", "id")
-                    if table == "memory_observations"
-                    else ("change", "event_id")
-                )
+            for table, kind, column in _DERIVED_INPUTS:
                 restriction, source_params = source_filter(kind, table, column, allowed_sources)
                 sql = (
                     SOURCE_CTE + f"UPDATE {table} SET "
@@ -1237,12 +1186,7 @@ class SQLiteMemoryStore:
                 [namespace, *params],
             ).fetchone()[0]
             counts: dict[str, int] = {}
-            for table in ("memory_observations", "memory_dream_changes"):
-                kind, column = (
-                    ("observation", "id")
-                    if table == "memory_observations"
-                    else ("change", "event_id")
-                )
+            for table, kind, column in _DERIVED_INPUTS:
                 restriction, params = source_filter(kind, table, column, allowed_sources)
                 for row in connection.execute(
                     SOURCE_CTE + f"SELECT status,count(*) AS count FROM {table} WHERE "
@@ -1279,14 +1223,17 @@ class SQLiteMemoryStore:
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         """拥有提交、回滚与关闭，统一转换 SQLite 底层错误。"""
-        connection = self._connect()
+        operation = "connect"
         try:
-            with connection:
-                yield connection
+            with closing(self._connect()) as connection:
+                operation = "transaction"
+                with connection:
+                    yield connection
+                operation = "close"
         except sqlite3.Error as exc:
-            raise IrisMemoryError("SQLite memory 操作失败", path=str(self.path)) from exc
-        finally:
-            connection.close()
+            raise IrisMemoryError(
+                "SQLite memory 操作失败", path=str(self.path), operation=operation
+            ) from exc
 
     def _advance_item_revision(self, connection: sqlite3.Connection, namespace: str) -> None:
         """正式条目或当前证据发生实质变化时推进唯一版本。"""
@@ -1480,7 +1427,7 @@ class SQLiteMemoryStore:
             sql += f" AND {id_column} IN (SELECT value FROM json_each(?))"
             params.append(_dump_json(list(ids)))
         sql += " ORDER BY rowid LIMIT ?"
-        params.append(_validated_list_limit(limit))
+        params.append(limit)
         return connection.execute(sql, params).fetchall()
 
     def _snapshot_current(self, connection: sqlite3.Connection, snapshot: DreamSnapshot) -> bool:
@@ -1633,37 +1580,26 @@ class SQLiteMemoryStore:
         )
 
 
-def _query_clause(
-    query: MemorySearchQuery, namespaces: Sequence[str], *, item_alias: str = ""
+def _item_filter(
+    namespaces: Sequence[str],
+    categories: Sequence[MemoryCategory] | None = None,
+    kinds: Sequence[MemoryItemKind] | None = None,
+    *,
+    include_deleted: bool = False,
 ) -> tuple[str, list[Any]]:
-    """生成查询 SQL 条件。"""
-    clause, params = _namespaces_clause(namespaces, alias=item_alias)
-    clause += f" AND {_column('status', item_alias)} = ?"
-    params.append(MemoryItemStatus.ACTIVE.value)
-    if query.categories:
-        clause += f" AND {_column('category', item_alias)} IN ({_placeholders(query.categories)})"
-        params.extend(category.value for category in query.categories)
-    if query.kinds:
-        clause += f" AND {_column('kind', item_alias)} IN ({_placeholders(query.kinds)})"
-        params.extend(kind.value for kind in query.kinds)
+    """在排序和分页前统一限定条目读取范围。"""
+    clause = f"i.namespace IN ({_placeholders(namespaces)})"
+    params: list[Any] = list(namespaces)
+    if not include_deleted:
+        clause += " AND i.status = ?"
+        params.append(MemoryItemStatus.ACTIVE.value)
+    if categories:
+        clause += f" AND i.category IN ({_placeholders(categories)})"
+        params.extend(category.value for category in categories)
+    if kinds:
+        clause += f" AND i.kind IN ({_placeholders(kinds)})"
+        params.extend(kind.value for kind in kinds)
     return clause, params
-
-
-def _namespaces_clause(namespaces: Sequence[str], *, alias: str = "") -> tuple[str, list[Any]]:
-    """一次 SQL 联合全部读取 namespace。"""
-    return f"{_column('namespace', alias)} IN ({_placeholders(namespaces)})", list(namespaces)
-
-
-def _namespace_clause(namespace: str) -> tuple[str, list[Any]]:
-    """生成写入或候选操作绑定的单 namespace 条件。"""
-    return "namespace = ?", [namespace]
-
-
-def _column(name: str, alias: str) -> str:
-    """按需生成带表别名的列名。"""
-    if not alias:
-        return name
-    return f"{alias}.{name}"
 
 
 def _row_to_item(row: sqlite3.Row) -> MemoryItem:

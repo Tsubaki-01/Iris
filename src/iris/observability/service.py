@@ -250,7 +250,7 @@ class Observability:
         try:
             if self._config.capture_content and span.is_recording():
                 values = content.request_attributes(request, self._config.max_content_chars)
-                self.attributes(span, values)
+                span.set_attributes(values)
                 return tuple(cast(list[str], values.get("iris.content.truncated_fields", [])))
         except Exception:
             _logger.exception("观测请求正文投影失败")
@@ -272,7 +272,7 @@ class Observability:
                         *truncated_fields,
                         *cast(list[str], values.get("iris.content.truncated_fields", [])),
                     ]
-                self.attributes(span, values)
+                span.set_attributes(values)
         except Exception:
             _logger.exception("观测响应正文投影失败")
 
@@ -285,9 +285,8 @@ class Observability:
         """在 gate 后读取参数和已有最终结果；等待或异常时不伪造输出。"""
         try:
             if self._config.capture_content and span.is_recording():
-                self.attributes(
-                    span,
-                    content.tool_attributes(arguments, result, self._config.max_content_chars),
+                span.set_attributes(
+                    content.tool_attributes(arguments, result, self._config.max_content_chars)
                 )
         except Exception:
             _logger.exception("观测工具正文投影失败")

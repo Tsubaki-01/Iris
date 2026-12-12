@@ -31,7 +31,6 @@ from ..tools import (
     schema_from_pydantic_model,
 )
 from ..utils.sources import SourceDocument
-from ._paths import is_resolved_within
 from .models import _NAME_RE, SkillMetadata
 from .registry import SkillRegistry
 
@@ -183,13 +182,13 @@ class LoadSkillTool(BaseTool):
         workspace = context.workspace_root.resolve(strict=False)
         root = metadata.root_dir.resolve(strict=False)
         skill_file = metadata.skill_file.resolve(strict=False)
-        if not is_resolved_within(root, workspace):
+        if not root.is_relative_to(workspace):
             raise IrisSkillPathError(
                 "Skill root 不在 workspace 内",
                 path=str(root),
                 workspace_root=str(workspace),
             )
-        if not is_resolved_within(skill_file, root):
+        if not skill_file.is_relative_to(root):
             raise IrisSkillPathError(
                 "Skill 文件不在 Skill root 内",
                 path=str(skill_file),

@@ -43,11 +43,7 @@ class AskQuestionTool(BaseTool):
     """将模型问题标识为需要 runtime 创建的 human interaction。"""
 
     def __init__(self) -> None:
-        self.definition = self._definition()
-
-    @staticmethod
-    def _definition() -> ToolDefinition:
-        return ToolDefinition(
+        self.definition = ToolDefinition(
             name="ask_question",
             description="向人类提出一个问题，并通过 HITL 返回回答。",
             input_schema=schema_from_pydantic_model(AskQuestionInput),

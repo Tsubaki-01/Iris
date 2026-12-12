@@ -88,7 +88,8 @@ class ToolRegistry:
         pending: set[str] = set()
         for tool in tools:
             for name in (tool.definition.name, *tool.definition.aliases):
-                self._validate_available_name(name, pending)
+                if name in self._tools or name in self._aliases or name in pending:
+                    raise IrisToolValidationError("工具名称或别名重复", name=name)
                 pending.add(name)
         for tool in tools:
             self._tools[tool.definition.name] = tool
@@ -260,20 +261,6 @@ class ToolRegistry:
             list[BaseTool]: 所有被正确录于当前缓存池的工作工具列表。
         """
         return list(self._tools.values())
-
-    def _validate_available_name(self, name: str, pending: set[str]) -> None:
-        """校验名称未与已注册名称或别名冲突。
-
-        拦截任何会导致当前映射网络受损或死循环的更新。
-
-        Args:
-            name (str): 预期录入数据库的工具新分配指称名。
-
-        Raises:
-            IrisToolValidationError: 当目标查重在本体或别名任何一面未通过时引爆。
-        """
-        if name in self._tools or name in self._aliases or name in pending:
-            raise IrisToolValidationError("工具名称或别名重复", name=name)
 
     # endregion
 

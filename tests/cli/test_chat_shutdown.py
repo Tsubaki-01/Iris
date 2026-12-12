@@ -122,7 +122,7 @@ def test_mcp_shutdown_drains_original_calls_before_closing_background_loop(
         active = runner.store.load_session_lane("cli")
         assert active is not None
     finally:
-        host._require_loop().call_soon_threadsafe(peer.release_cleanup.set)
+        host._loop.call_soon_threadsafe(peer.release_cleanup.set)
         closer.join(5)
     assert not closer.is_alive() and not host._thread.is_alive()
     assert peer.events.count("close") == peer.events.count("open") == 1 + 2 * int(waiting_parent)

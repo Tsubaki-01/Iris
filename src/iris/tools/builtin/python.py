@@ -2,11 +2,10 @@
 
 from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...command.models import CommandMode, PythonCode
 from ...command.service import CommandBinding
-from ...exceptions import IrisToolValidationError
 from ..base import (
     BaseTool,
     ToolCapability,
@@ -15,7 +14,7 @@ from ..base import (
     ToolResult,
     ToolTimeoutOwner,
 )
-from ..schema import schema_from_pydantic_model
+from ..schema import schema_from_pydantic_model, validate_tool_input
 from ._command import command_boundary_description, run_command
 
 
@@ -71,12 +70,7 @@ class RunPythonTool(BaseTool):
 
     def validate_input(self, params: dict[str, Any]) -> RunPythonInput:
         """解析原始输入，不在宿主编译或改写用户代码。"""
-        try:
-            return RunPythonInput.model_validate(params)
-        except ValidationError as error:
-            raise IrisToolValidationError(
-                "run_python 参数校验失败", errors=error.errors()
-            ) from error
+        return validate_tool_input(RunPythonInput, params, self.name)
 
     async def arun(
         self, params: BaseModel | dict[str, Any], context: ToolExecutionContext

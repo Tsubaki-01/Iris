@@ -34,7 +34,7 @@ class ReportProvider(ScriptedProvider):
         response = await super().complete(request)
         if any(call.id == "python-report" for call in response.to_msg().tool_calls):
             self.error_feedback = "\n".join(
-                result.content
+                result.text
                 for message in request.messages
                 for result in message.tool_results
                 if result.tool_use_id == "python-broken" and result.is_error

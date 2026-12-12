@@ -1,5 +1,6 @@
 """两种后端共用的有限导航页投影，不负责查询与过滤。"""
 
+from ..exceptions import IrisRunStateError
 from ..lifecycle.history import (
     ChildRunPage,
     ChildRunSummary,
@@ -10,6 +11,14 @@ from ..lifecycle.history import (
     SessionSummary,
 )
 from ..lifecycle.models import RunSnapshot
+
+
+def validate_event_cursor(after_sequence: int, limit: int | None) -> None:
+    """检查事件起点和可选的严格正整数页长。"""
+    if after_sequence < 0:
+        raise IrisRunStateError("after_sequence 不能小于 0", after_sequence=after_sequence)
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise IrisRunStateError("limit 必须是正整数", limit=limit)
 
 
 def session_page(items: list[SessionSummary], limit: int) -> SessionPage:

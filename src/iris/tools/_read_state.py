@@ -15,7 +15,6 @@ class ReadFileRecord(BaseModel):
     path: Path
     mtime_ns: int
     size_bytes: int
-    digest: str | None = None
 
 
 class ReadFileState(BaseModel):

@@ -41,6 +41,25 @@ def observe_provider(
     return _CompletionProvider(provider, observability)
 
 
+def _chat_span(obs: Observability, request: LLMRequest, parent: Context | None = None) -> Span:
+    """创建模型请求区间，流式调用沿用创建时的父上下文。"""
+    return obs.start_span(
+        f"chat {request.model}",
+        kind=SpanKind.CLIENT,
+        context=parent,
+        attributes={"gen_ai.operation.name": "chat", "gen_ai.request.model": request.model},
+    )
+
+
+def _error_usage(error: Exception) -> Mapping[str, int] | None:
+    """只读取提供方异常显式报告的用量。"""
+    return (
+        cast(Mapping[str, int] | None, error.context.get("usage"))
+        if isinstance(error, IrisProviderError)
+        else None
+    )
+
+
 def _usage(
     observability: Observability,
     span: Span,
@@ -97,11 +116,7 @@ class _CompletionProvider:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """记录一次真实调用，原样返回响应或传播业务异常与取消。"""
         obs = self._observability
-        span = obs.start_span(
-            f"chat {request.model}",
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.operation.name": "chat", "gen_ai.request.model": request.model},
-        )
+        span = _chat_span(obs, request)
         try:
             truncated_fields = obs.record_request(span, request)
             with obs.use_span(span):
@@ -116,11 +131,8 @@ class _CompletionProvider:
         except Exception as error:
             obs.attributes(span, {"iris.model.outcome": "failed"})
             obs.error(span, error)
-            if (
-                isinstance(error, IrisProviderError)
-                and (reported_usage := error.context.get("usage")) is not None
-            ):
-                _usage(obs, span, cast(Mapping[str, int], reported_usage))
+            if (reported_usage := _error_usage(error)) is not None:
+                _usage(obs, span, reported_usage)
             raise
         finally:
             obs.end_span(span)
@@ -147,12 +159,7 @@ class _StreamingProvider(_CompletionProvider):
     ) -> AsyncIterator[ModelStreamEvent]:
         """原样转交事件并在结束时记录最后已知用量与实际终态。"""
         obs = self._observability
-        span = obs.start_span(
-            f"chat {request.model}",
-            kind=SpanKind.CLIENT,
-            context=parent,
-            attributes={"gen_ai.operation.name": "chat", "gen_ai.request.model": request.model},
-        )
+        span = _chat_span(obs, request, parent)
         outcome: str | None = None
         usage: LLMResponse | ModelUsageSnapshot | Mapping[str, int] | None = None
         events: AsyncIterator[ModelStreamEvent] | None = None
@@ -204,11 +211,8 @@ class _StreamingProvider(_CompletionProvider):
             if outcome is None:
                 outcome = "failed"
                 obs.error(span, error)
-            if (
-                isinstance(error, IrisProviderError)
-                and (reported_usage := error.context.get("usage")) is not None
-            ):
-                usage = cast(Mapping[str, int], reported_usage)
+            if (reported_usage := _error_usage(error)) is not None:
+                usage = reported_usage
             raise
         finally:
             try:

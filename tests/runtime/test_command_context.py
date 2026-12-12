@@ -45,7 +45,11 @@ def test_environment_and_adopted_memory_are_composed_once(
     if memory_enabled:
         assert system.text.index("</runtime_environment>") < system.text.index("adopted memory")
     assert len([message for message in first.messages if message.role is Role.SYSTEM]) == 1
-    assert first.messages == second.messages
+    # 每次构建都会新建系统消息，只比较其内容与固定字段。
+    assert first.messages[0].model_dump(exclude={"timestamp"}) == second.messages[0].model_dump(
+        exclude={"timestamp"}
+    )
+    assert first.messages[1:] == second.messages[1:]
     assert all("runtime_environment" not in message.text for message in first.messages[1:])
 
 

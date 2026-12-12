@@ -290,7 +290,14 @@ class CommitPortToolEffectGuard(ToolEffectGuard):
         if prepared.tool_use != expected:
             raise IrisRunConflictError("revalidated tool call 与 cursor subject 不匹配")
 
-        call = self._runtime_tool_call(prepared)
+        call = build_runtime_tool_call(
+            activation=self._activation,
+            cursor=self._cursor,
+            prepared=prepared,
+            workspace_root=self._workspace_root,
+            ordinal=self._tool_index + 1,
+            interaction_id=self._interaction_id,
+        )
         existing = self._claims.get(call.tool_call_id)
         if existing is not None:
             if existing[0] != call:
@@ -317,16 +324,6 @@ class CommitPortToolEffectGuard(ToolEffectGuard):
         """返回 durable claim 对应的 runtime tool fact。"""
         item = self._claims.get(tool_call_id)
         return None if item is None else item[0]
-
-    def _runtime_tool_call(self, prepared: PreparedToolCall) -> RuntimeToolCall:
-        return build_runtime_tool_call(
-            activation=self._activation,
-            cursor=self._cursor,
-            prepared=prepared,
-            workspace_root=self._workspace_root,
-            ordinal=self._tool_index + 1,
-            interaction_id=self._interaction_id,
-        )
 
 
 __all__ = [

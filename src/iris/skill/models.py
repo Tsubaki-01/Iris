@@ -26,15 +26,6 @@ class SkillScope(StrEnum):
     PROJECT = "project"
 
 
-def _normalize_description(value: str, max_chars: int) -> tuple[str, bool]:
-    """规范化 description，并返回是否发生截断。"""
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError("description 不能为空")
-    truncated = len(normalized) > max_chars
-    return normalized[:max_chars], truncated
-
-
 class SkillMetadata(BaseModel):
     """不包含正文的单条 Skill 元数据。"""
 

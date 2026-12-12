@@ -1,11 +1,11 @@
-"""两种协议共用的流关闭、失败投影与首事件前失败构造。"""
+"""两种协议共用的流驱动、关闭与失败投影。"""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..exceptions import (
     IrisAPIConnectionError,
@@ -14,9 +14,34 @@ from ..exceptions import (
     IrisProviderStreamProtocolError,
     IrisRateLimitExceededError,
 )
-from ..message import ModelResponseFailed, ModelStreamScope, ProviderStreamError
+from ..message import ModelResponseFailed, ModelStreamEvent, ModelStreamScope, ProviderStreamError
+
+if TYPE_CHECKING:
+    from ._chat_completions_streaming import ChatCompletionsStreamAccumulator
+    from ._responses_streaming import ResponsesStreamAccumulator
 
 _logger = logging.getLogger(__name__)
+
+
+async def iter_stream_events(
+    raw_stream: AsyncIterator[Any],
+    accumulator: ResponsesStreamAccumulator | ChatCompletionsStreamAccumulator,
+    error_mapper: Callable[[Exception], IrisProviderError],
+) -> AsyncGenerator[ModelStreamEvent, None]:
+    """按协议累积增量，原生终态或 EOF 结束时关闭底层流。"""
+    try:
+        async for chunk in raw_stream:
+            for event in accumulator.feed(chunk):
+                yield event
+            if accumulator.terminal_emitted:
+                return
+        for event in accumulator.finish():
+            yield event
+    except Exception as exc:
+        for event in accumulator.failure_events(error_mapper(exc)):
+            yield event
+    finally:
+        await close_raw_stream(raw_stream)
 
 
 async def close_raw_stream(raw_stream: AsyncIterator[Any]) -> None:

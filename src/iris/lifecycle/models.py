@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -162,6 +163,13 @@ def _trim_required(value: str, *, field_name: str) -> str:
     return normalized
 
 
+def _validate_text(value: str, info: ValidationInfo) -> str:
+    return _trim_required(value, field_name=str(info.field_name))
+
+
+_RequiredText = Annotated[str, AfterValidator(_validate_text)]
+
+
 def normalize_run_input(value: str | list[DataBlock]) -> str | list[DataBlock]:
     """在 public admission 边界规范化文字，保留有效数据块的顺序和内容。"""
     if isinstance(value, str):
@@ -171,19 +179,14 @@ def normalize_run_input(value: str | list[DataBlock]) -> str | list[DataBlock]:
     return value
 
 
-def _aware_utc(value: datetime | None, *, field_name: str) -> datetime | None:
-    if value is None:
-        return None
+def _required_aware_utc(value: datetime, *, field_name: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field_name} 必须包含时区")
     return value.astimezone(UTC)
 
 
-def _required_aware_utc(value: datetime, *, field_name: str) -> datetime:
-    validated = _aware_utc(value, field_name=field_name)
-    if validated is None:
-        raise ValueError(f"{field_name} 不能为空")
-    return validated
+def _aware_utc(value: datetime | None, *, field_name: str) -> datetime | None:
+    return None if value is None else _required_aware_utc(value, field_name=field_name)
 
 
 def _validate_phase_facts(
@@ -221,15 +224,10 @@ class _FrozenModel(BaseModel):
 class SubagentRunLink(_FrozenModel):
     """父工具调用到唯一 child run 的 durable locator。"""
 
-    parent_run_id: str
-    parent_tool_call_id: str
-    child_run_id: str
-    agent_selector: str
-
-    @field_validator("parent_run_id", "parent_tool_call_id", "child_run_id", "agent_selector")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
+    parent_run_id: _RequiredText
+    parent_tool_call_id: _RequiredText
+    child_run_id: _RequiredText
+    agent_selector: _RequiredText
 
 
 class RunLimits(_FrozenModel):
@@ -249,24 +247,14 @@ class AgentRunRequest(_FrozenModel):
     """调用方提交的一次 logical run 请求。"""
 
     input: str | list[DataBlock]
-    session_id: str = "default"
-    run_id: str | None = None
+    session_id: _RequiredText = "default"
+    run_id: _RequiredText | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("input")
     @classmethod
     def _validate_input(cls, value: str | list[DataBlock]) -> str | list[DataBlock]:
         return normalize_run_input(value)
-
-    @field_validator("session_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("run_id")
-    @classmethod
-    def _validate_optional_run_id(cls, value: str | None) -> str | None:
-        return None if value is None else _trim_required(value, field_name="run_id")
 
     @field_validator("metadata")
     @classmethod
@@ -374,15 +362,10 @@ class RunUsage(_FrozenModel):
 class RunErrorInfo(_FrozenModel):
     """Logical run 对外返回的结构化错误。"""
 
-    code: str
-    message: str
+    code: _RequiredText
+    message: _RequiredText
     source: RunErrorSource
     details: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("code", "message")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("details")
     @classmethod
@@ -393,16 +376,16 @@ class RunErrorInfo(_FrozenModel):
 class RunSnapshot(_FrozenModel):
     """调用方可观察的 logical run 不可变快照。"""
 
-    run_id: str
-    session_id: str
-    agent_id: str
+    run_id: _RequiredText
+    session_id: _RequiredText
+    agent_id: _RequiredText
     phase: RunPhase
     stop_reason: RunStopReason | None = None
     revision: int = Field(ge=1)
-    current_activation_id: str | None = None
-    pending_interaction_id: str | None = None
+    current_activation_id: _RequiredText | None = None
+    pending_interaction_id: _RequiredText | None = None
     cancellation_requested_at: datetime | None = None
-    cancellation_reason: str | None = None
+    cancellation_reason: _RequiredText | None = None
     limits: RunLimits
     usage: RunUsage
     checkpoint_sequence: int = Field(ge=0)
@@ -411,16 +394,6 @@ class RunSnapshot(_FrozenModel):
     started_at: datetime
     updated_at: datetime
     finished_at: datetime | None = None
-
-    @field_validator("run_id", "session_id", "agent_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("current_activation_id", "pending_interaction_id", "cancellation_reason")
-    @classmethod
-    def _validate_optional_text(cls, value: str | None, info: ValidationInfo) -> str | None:
-        return None if value is None else _trim_required(value, field_name=str(info.field_name))
 
     @field_validator(
         "cancellation_requested_at",
@@ -490,9 +463,9 @@ class RunResult(_FrozenModel):
 class RunRecord(_FrozenModel):
     """Store 内 logical run aggregate 的权威记录。"""
 
-    run_id: str
-    session_id: str
-    agent_id: str
+    run_id: _RequiredText
+    session_id: _RequiredText
+    agent_id: _RequiredText
     request: AgentRunRequest
     options: AgentRunOptions
     initial_session_message_count: int = Field(ge=0)
@@ -501,10 +474,10 @@ class RunRecord(_FrozenModel):
     terminal_session_message_count: int | None = Field(default=None, ge=0)
     terminal_compaction: SessionCompaction | None = None
     revision: int = Field(ge=1)
-    current_activation_id: str | None = None
-    pending_interaction_id: str | None = None
+    current_activation_id: _RequiredText | None = None
+    pending_interaction_id: _RequiredText | None = None
     cancellation_requested_at: datetime | None = None
-    cancellation_reason: str | None = None
+    cancellation_reason: _RequiredText | None = None
     usage: RunUsage = Field(default_factory=RunUsage)
     assistant_message: Msg | None = None
     error: RunErrorInfo | None = None
@@ -514,16 +487,6 @@ class RunRecord(_FrozenModel):
     started_at: datetime
     updated_at: datetime
     finished_at: datetime | None = None
-
-    @field_validator("run_id", "session_id", "agent_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("current_activation_id", "pending_interaction_id", "cancellation_reason")
-    @classmethod
-    def _validate_optional_text(cls, value: str | None, info: ValidationInfo) -> str | None:
-        return None if value is None else _trim_required(value, field_name=str(info.field_name))
 
     @field_validator(
         "cancellation_requested_at",
@@ -566,25 +529,15 @@ class RunRecord(_FrozenModel):
 class RunControlSnapshot(_FrozenModel):
     """包含 session 归属与 activation/cancellation 事实的最小 run 投影。"""
 
-    run_id: str
-    session_id: str
+    run_id: _RequiredText
+    session_id: _RequiredText
     phase: RunPhase
     revision: int = Field(ge=1)
-    current_activation_id: str | None
+    current_activation_id: _RequiredText | None
     cancellation_requested_at: datetime | None
-    cancellation_reason: str | None
+    cancellation_reason: _RequiredText | None
     last_event_sequence: int = Field(ge=1)
     updated_at: datetime
-
-    @field_validator("run_id", "session_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("current_activation_id", "cancellation_reason")
-    @classmethod
-    def _validate_optional_text(cls, value: str | None, info: ValidationInfo) -> str | None:
-        return None if value is None else _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("cancellation_requested_at")
     @classmethod
@@ -624,22 +577,12 @@ class SessionReadState(_FrozenModel):
 class SessionSnapshot(_FrozenModel):
     """一个 session 的消息历史、固定上下文窗口与 CAS revision。"""
 
-    session_id: str
+    session_id: _RequiredText
     revision: int = Field(default=0, ge=0)
     messages: list[Msg] = Field(default_factory=list)
     compaction: SessionCompaction | None = None
     context_window: SessionContextWindow | None = None
-    forked_from_run_id: str | None = None
-
-    @field_validator("session_id")
-    @classmethod
-    def _validate_session_id(cls, value: str) -> str:
-        return _trim_required(value, field_name="session_id")
-
-    @field_validator("forked_from_run_id")
-    @classmethod
-    def _validate_forked_from_run_id(cls, value: str | None) -> str | None:
-        return None if value is None else _trim_required(value, field_name="forked_from_run_id")
+    forked_from_run_id: _RequiredText | None = None
 
     @model_validator(mode="after")
     def _validate_compaction(self) -> SessionSnapshot:
@@ -653,19 +596,14 @@ class SessionSnapshot(_FrozenModel):
 class ActivationRecord(_FrozenModel):
     """一次 activation fence 的 durable 记录。"""
 
-    activation_id: str
-    run_id: str
+    activation_id: _RequiredText
+    run_id: _RequiredText
     ordinal: int = Field(ge=1)
     kind: ActivationKind
     status: ActivationStatus
     outcome: ActivationOutcome | None = None
     started_at: datetime
     ended_at: datetime | None = None
-
-    @field_validator("activation_id", "run_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("started_at", "ended_at")
     @classmethod
@@ -686,19 +624,14 @@ class RunCheckpoint(_FrozenModel):
     """Logical run 当前可恢复位置。"""
 
     checkpoint_version: Literal[4] = 4
-    run_id: str
+    run_id: _RequiredText
     sequence: int = Field(ge=1)
-    activation_id: str
+    activation_id: _RequiredText
     engine_cursor: dict[str, Any]
     session_revision: int = Field(ge=0)
     model_steps_reserved: int = Field(ge=0)
     model_steps_committed: int = Field(ge=0)
     resumability: CheckpointResumability = CheckpointResumability.SAFE
-
-    @field_validator("run_id", "activation_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("engine_cursor")
     @classmethod
@@ -717,32 +650,22 @@ class RunCheckpoint(_FrozenModel):
 class RunToolCallRecord(_FrozenModel):
     """工具调用从 prepared 到 durable result 的状态记录。"""
 
-    run_id: str
+    run_id: _RequiredText
     step_index: int = Field(ge=0)
     ordinal: int = Field(ge=1)
-    tool_call_id: str
-    tool_name: str
+    tool_call_id: _RequiredText
+    tool_name: _RequiredText
     arguments: dict[str, Any]
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    interaction_id: str | None = None
+    interaction_id: _RequiredText | None = None
     phase: ToolCallPhase
-    claim_activation_id: str | None = None
+    claim_activation_id: _RequiredText | None = None
     result: ToolResult | None = None
     version: int = Field(ge=1)
     created_at: datetime
     updated_at: datetime
     claimed_at: datetime | None = None
     committed_at: datetime | None = None
-
-    @field_validator("run_id", "tool_call_id", "tool_name")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("interaction_id", "claim_activation_id")
-    @classmethod
-    def _validate_optional_text(cls, value: str | None, info: ValidationInfo) -> str | None:
-        return None if value is None else _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("arguments")
     @classmethod
@@ -787,25 +710,15 @@ class RunToolCallRecord(_FrozenModel):
 class RunEvent(_FrozenModel):
     """与 aggregate mutation 同事务追加的 durable 事件。"""
 
-    run_id: str
-    session_id: str
+    run_id: _RequiredText
+    session_id: _RequiredText
     sequence: int = Field(ge=1)
     kind: RunEventKind
     occurred_at: datetime
-    activation_id: str | None = None
+    activation_id: _RequiredText | None = None
     step_index: int | None = Field(default=None, ge=0)
-    correlation_id: str | None = None
+    correlation_id: _RequiredText | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("run_id", "session_id")
-    @classmethod
-    def _validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        return _trim_required(value, field_name=str(info.field_name))
-
-    @field_validator("activation_id", "correlation_id")
-    @classmethod
-    def _validate_optional_text(cls, value: str | None, info: ValidationInfo) -> str | None:
-        return None if value is None else _trim_required(value, field_name=str(info.field_name))
 
     @field_validator("occurred_at")
     @classmethod

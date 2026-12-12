@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -29,12 +29,11 @@ from ..message import (
     ModelUsageSnapshot,
     ModelUsageUpdated,
 )
-from ._stream_utils import close_raw_stream, safe_provider_error
+from ._stream_utils import safe_provider_error
 from ._usage import known_usage, parse_usage
 from .responses import ResponsesMapper
 
 _AsMapping = Callable[[Any], Mapping[str, Any]]
-_ErrorMapper = Callable[[Exception], IrisProviderError]
 _TEXT_EVENTS = {
     "response.output_text": ("text", "content_index", "text"),
     "response.refusal": ("text", "content_index", "refusal"),
@@ -309,31 +308,3 @@ class ResponsesStreamAccumulator:
         }
         self._sequence += 1
         return fields
-
-
-async def _iter_responses_events(
-    raw_stream: AsyncIterator[Any],
-    *,
-    scope: ModelStreamScope,
-    as_mapping: _AsMapping,
-    error_mapper: _ErrorMapper,
-) -> AsyncGenerator[ModelStreamEvent, None]:
-    """拉取 LiteLLM Responses 事件；唯一终态后停止拉取并关闭底层流。"""
-    accumulator = ResponsesStreamAccumulator(scope=scope, as_mapping=as_mapping)
-    try:
-        try:
-            async for raw_event in raw_stream:
-                for event in accumulator.feed(raw_event):
-                    yield event
-                if accumulator.terminal_emitted:
-                    return
-            for event in accumulator.finish():
-                yield event
-        except IrisProviderError as exc:
-            for event in accumulator.failure_events(exc):
-                yield event
-        except Exception as exc:
-            for event in accumulator.failure_events(error_mapper(exc)):
-                yield event
-    finally:
-        await close_raw_stream(raw_stream)

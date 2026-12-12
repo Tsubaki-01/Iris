@@ -49,7 +49,7 @@ class WorkspacePolicy:
         raw_path = Path(path)
         candidate = raw_path if raw_path.is_absolute() else root / raw_path
         resolved = candidate.resolve(strict=False)
-        if not _is_resolved_within(resolved, root):
+        if not resolved.is_relative_to(root):
             raise IrisToolValidationError(
                 "PATH_OUTSIDE_WORKSPACE: 路径不在 workspace 内",
                 path=path,
@@ -59,19 +59,7 @@ class WorkspacePolicy:
 
     def is_within_workspace(self, path: Path, workspace_root: Path) -> bool:
         """判断路径是否在 workspace 内。"""
-        return _is_resolved_within(
-            path.resolve(strict=False),
-            workspace_root.resolve(strict=False),
-        )
-
-
-def _is_resolved_within(path: Path, root: Path) -> bool:
-    """判断两个已 resolve 路径的包含关系。"""
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
+        return path.resolve(strict=False).is_relative_to(workspace_root.resolve(strict=False))
 
 
 class PermissionPolicy:
@@ -93,12 +81,10 @@ class DefaultPermissionPolicy(PermissionPolicy):
     def __init__(
         self,
         *,
-        workspace_policy: WorkspacePolicy | None = None,
         write_mode: Literal["confirm", "allow", "deny"] = "confirm",
         execute_mode: Literal["confirm", "allow", "deny"] = "confirm",
     ) -> None:
         """初始化默认策略。"""
-        self.workspace_policy = workspace_policy or WorkspacePolicy()
         self.write_mode = write_mode
         self.execute_mode = execute_mode
 

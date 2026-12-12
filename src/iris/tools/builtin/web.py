@@ -12,14 +12,13 @@ from pydantic import (
     PlainSerializer,
     StringConstraints,
     UrlConstraints,
-    ValidationError,
     field_validator,
 )
 
-from ...exceptions import IrisToolExecutionError, IrisToolValidationError
+from ...exceptions import IrisToolExecutionError
 from ...message import TextBlock
 from ..base import BaseTool, ToolCapability, ToolDefinition, ToolExecutionContext, ToolResult
-from ..schema import schema_from_pydantic_model
+from ..schema import schema_from_pydantic_model, validate_tool_input
 from ._web_http import WebProvider, post_web
 
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -152,7 +151,7 @@ class WebSearchTool(BaseTool):
         """接收服务选择及对应凭据，构造时固定模型可见的参数。"""
         self._api_key = api_key
         self.provider = provider
-        self._input_model = {
+        self._input_model: type[WebSearchInput | DeepSeekWebSearchInput] = {
             "tavily": WebSearchInput,
             "deepseek": DeepSeekWebSearchInput,
         }[provider]
@@ -172,10 +171,7 @@ class WebSearchTool(BaseTool):
 
     def validate_input(self, params: dict[str, Any]) -> WebSearchInput | DeepSeekWebSearchInput:
         """在原始工具参数首次进入时解析输入。"""
-        try:
-            return self._input_model.model_validate(params)
-        except ValidationError as exc:
-            raise IrisToolValidationError("web_search 参数校验失败", errors=exc.errors()) from exc
+        return validate_tool_input(self._input_model, params, self.name)
 
     async def arun(
         self, params: BaseModel | dict[str, Any], context: ToolExecutionContext
@@ -243,7 +239,10 @@ class WebFetchTool(BaseTool):
         """接收服务选择及对应凭据，构造时固定模型可见的参数。"""
         self._api_key = api_key
         self.provider = provider
-        self._input_model = {"tavily": WebFetchInput, "deepseek": DeepSeekWebFetchInput}[provider]
+        self._input_model: type[WebFetchInput | DeepSeekWebFetchInput] = {
+            "tavily": WebFetchInput,
+            "deepseek": DeepSeekWebFetchInput,
+        }[provider]
         self.definition = ToolDefinition(
             name="web_fetch",
             description=(
@@ -265,10 +264,7 @@ class WebFetchTool(BaseTool):
 
     def validate_input(self, params: dict[str, Any]) -> WebFetchInput | DeepSeekWebFetchInput:
         """在原始工具参数首次进入时解析输入。"""
-        try:
-            return self._input_model.model_validate(params)
-        except ValidationError as exc:
-            raise IrisToolValidationError("web_fetch 参数校验失败", errors=exc.errors()) from exc
+        return validate_tool_input(self._input_model, params, self.name)
 
     async def arun(
         self, params: BaseModel | dict[str, Any], context: ToolExecutionContext

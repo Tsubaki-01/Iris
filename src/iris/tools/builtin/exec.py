@@ -2,11 +2,10 @@
 
 from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...command.models import ShellCommand
 from ...command.service import CommandBinding
-from ...exceptions import IrisToolValidationError
 from ..base import (
     BaseTool,
     ToolCapability,
@@ -15,7 +14,7 @@ from ..base import (
     ToolResult,
     ToolTimeoutOwner,
 )
-from ..schema import schema_from_pydantic_model
+from ..schema import schema_from_pydantic_model, validate_tool_input
 from ._command import command_boundary_description, run_command
 
 
@@ -62,12 +61,7 @@ class ExecCommandTool(BaseTool):
 
     def validate_input(self, params: dict[str, Any]) -> ExecCommandInput:
         """在模型参数首次进入时解析一次，不改写 shell 命令内容。"""
-        try:
-            return ExecCommandInput.model_validate(params)
-        except ValidationError as error:
-            raise IrisToolValidationError(
-                "exec_command 参数校验失败", errors=error.errors()
-            ) from error
+        return validate_tool_input(ExecCommandInput, params, self.name)
 
     async def arun(
         self, params: BaseModel | dict[str, Any], context: ToolExecutionContext

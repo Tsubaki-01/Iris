@@ -9,15 +9,13 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-from ..command.models import CommandStopSlot
 from ..exceptions import (
     IrisCancellationRequestedError,
-    IrisCommandCleanupError,
     IrisError,
     IrisHookError,
     IrisHookProtocolError,
-    IrisToolOutcomeUnknownError,
 )
+from ._control import CONTROL_ERRORS, control_from_error
 from ._dispatch_types import (
     CommandHookRegistration,
     DispatchOutcome,
@@ -42,12 +40,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 type _Registration = HookRegistration | CommandHookRegistration
-_CONTROL_ERRORS = (
-    asyncio.CancelledError,
-    IrisCancellationRequestedError,
-    IrisToolOutcomeUnknownError,
-    IrisCommandCleanupError,
-)
 
 
 class HookDispatcher:
@@ -126,7 +118,7 @@ async def _invoke(
         """Python 期限放在处理器 task 内；命令 adapter 使用后端自己的期限。"""
         nonlocal budget
         if isinstance(registration, CommandHookRegistration):
-            command = cast(CommandHookRegistration, registration)
+            command: CommandHookRegistration = registration
             return await command.handler(event, cancellation=cancellation)
         budget = asyncio.timeout(registration.timeout_seconds)
         try:
@@ -157,13 +149,13 @@ async def _invoke(
     try:
         while not task.done():
             if cancellation is not None and cancellation.requested and control is None:
-                control = _control_from_error(IrisCancellationRequestedError("Hook 响应 Run 取消"))
+                control = control_from_error(IrisCancellationRequestedError("Hook 响应 Run 取消"))
                 interrupt()
             await asyncio.wait(
                 {task}, timeout=0.01 if cancellation is not None and not cancellation_sent else None
             )
     except asyncio.CancelledError as error:
-        control = control or _control_from_error(error)
+        control = control or control_from_error(error)
         if not task.done() and not cancellation_sent:
             interrupt()
         while not task.done():
@@ -172,11 +164,11 @@ async def _invoke(
             except asyncio.CancelledError:
                 continue
     if cancellation is not None and cancellation.requested and control is None:
-        control = _control_from_error(IrisCancellationRequestedError("Hook 响应 Run 取消"))
+        control = control_from_error(IrisCancellationRequestedError("Hook 响应 Run 取消"))
     try:
         outcome = task.result()
-    except _CONTROL_ERRORS as error:
-        incoming = _control_from_error(error)
+    except CONTROL_ERRORS as error:
+        incoming = control_from_error(error)
         return HookInvocationOutcome(control=_merge_control(control, incoming))
     except Exception:
         if control is not None:
@@ -185,23 +177,6 @@ async def _invoke(
     if control is not None:
         return HookInvocationOutcome(control=_merge_control(control, outcome.control))
     return outcome
-
-
-def _control_from_error(error: BaseException) -> HookControl:
-    """将已知控制异常和其中的命令停止事实投影为内部类型。"""
-    if isinstance(error, IrisToolOutcomeUnknownError):
-        slot = CommandStopSlot(receipt=error.stop_receipt)
-        return HookControl("unknown", error, stop_slot=slot, unknown_error=error)
-    if isinstance(error, IrisCommandCleanupError):
-        slot = CommandStopSlot(cleanup_error=error)
-        if error.command_outcome is not None:
-            slot.record(
-                status=error.command_outcome.status, receipt=error.command_outcome.stop_receipt
-            )
-        return HookControl("cleanup", error, stop_slot=slot)
-    if isinstance(error, IrisCancellationRequestedError):
-        return HookControl("run_cancelled", error)
-    return HookControl("task_cancelled", error)
 
 
 def _merge_control(first: HookControl | None, incoming: HookControl | None) -> HookControl | None:

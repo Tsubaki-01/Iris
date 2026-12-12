@@ -26,6 +26,7 @@ from ..lifecycle import RunPhase, RunSnapshot, ToolCallPhase
 from ..lifecycle.history import RunCursor, SessionCursor
 from ..store import SQLiteStore
 from ..utils.background_io import BackgroundIO
+from ._cleanup import wait_for_cleanup
 from ._recovery_bindings import (
     backup_state_snapshots,
     collect_state_snapshots,
@@ -33,6 +34,7 @@ from ._recovery_bindings import (
 )
 from ._recovery_files import SnapshotStorage, archive_workspace, restore_database, restore_workspace
 from .recovery_models import (
+    DockerSnapshot,
     EnvironmentSnapshotManifest,
     MemoryStateSnapshot,
     RestoredEnvironment,
@@ -206,36 +208,8 @@ class RootRecoveryCoordinator:
                             source_id=store.source_id, snapshot_id=snapshot_id
                         ) as docker:
                             try:
-                                await self.io.run(partial(store.backup, candidate.lifecycle_backup))
-                                await self.io.run(
-                                    partial(backup_state_snapshots, self.root, states, candidate)
-                                )
-                                workspace = self.root.runtime.environment.workspace_root
-                                excluded = frozenset(
-                                    [
-                                        store.path.resolve(),
-                                        *(workspace / state.database_path for state in states),
-                                    ]
-                                )
-                                await self.io.run(
-                                    partial(
-                                        archive_workspace,
-                                        workspace,
-                                        candidate.workspace_archive,
-                                        excluded_files=excluded,
-                                    )
-                                )
-                                manifest = EnvironmentSnapshotManifest.model_construct(
-                                    snapshot_id=snapshot_id,
-                                    created_at=self.root._now(),
-                                    source_id=store.source_id,
-                                    workspace_root=workspace,
-                                    lifecycle_path=store.path.resolve(),
-                                    docker=docker,
-                                    states=states,
-                                )
-                                await self.io.run(
-                                    partial(storage.publish, manifest), complete_on_cancel=True
+                                manifest = await self._backup_and_publish(
+                                    storage, store, candidate, states, docker
                                 )
                                 published = True
                                 service.adopt_snapshot_retention(
@@ -276,6 +250,44 @@ class RootRecoveryCoordinator:
                         source_id=store.source_id,
                         keep_image_ref=None if previous is None else previous.docker.image_ref,
                     )
+
+    async def _backup_and_publish(
+        self,
+        storage: SnapshotStorage,
+        store: SQLiteStore,
+        candidate: SnapshotFiles,
+        states: tuple[StateSnapshot, ...],
+        docker: DockerSnapshot,
+    ) -> EnvironmentSnapshotManifest:
+        """在停写区间备份并发布，返回时由保存流程立即标记发布成功。"""
+        await self.io.run(partial(store.backup, candidate.lifecycle_backup))
+        await self.io.run(partial(backup_state_snapshots, self.root, states, candidate))
+        workspace = self.root.runtime.environment.workspace_root
+        excluded = frozenset(
+            [
+                store.path.resolve(),
+                *(workspace / state.database_path for state in states),
+            ]
+        )
+        await self.io.run(
+            partial(
+                archive_workspace,
+                workspace,
+                candidate.workspace_archive,
+                excluded_files=excluded,
+            )
+        )
+        manifest = EnvironmentSnapshotManifest.model_construct(
+            snapshot_id=candidate.snapshot_id,
+            created_at=self.root._now(),
+            source_id=store.source_id,
+            workspace_root=workspace,
+            lifecycle_path=store.path.resolve(),
+            docker=docker,
+            states=states,
+        )
+        await self.io.run(partial(storage.publish, manifest), complete_on_cancel=True)
+        return manifest
 
     async def cleanup_files(self) -> None:
         """正常关闭时收回专用目录中的非 latest 产物。"""
@@ -382,15 +394,7 @@ async def restore_environment(
             if service is not None:
                 await service.aclose()
 
-        task = asyncio.create_task(cleanup())
-        while True:
-            try:
-                await asyncio.shield(task)
-                break
-            except asyncio.CancelledError:
-                if task.done():
-                    task.result()
-                    break
+        await wait_for_cleanup(asyncio.create_task(cleanup()))
         raise
 
 
