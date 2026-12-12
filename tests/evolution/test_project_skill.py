@@ -179,6 +179,7 @@ async def test_update_publishes_stable_skill_and_consumes_only_once(
     assert empty.status == "empty"
     assert len(provider.requests) == 1
     assert not provider.requests[0].tools
+    assert provider.requests[0].response_format["strict"] is True
     prompt = provider.requests[0].messages[0].text
     assert "body" in prompt and "reason" in prompt and "项目" in prompt
     spans = exporter.get_finished_spans()

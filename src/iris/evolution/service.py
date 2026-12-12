@@ -23,6 +23,7 @@ from ..utils.background_io import BackgroundIO
 from ..utils.files import atomic_write_text
 from ..utils.generation_worker import check_generation_cancelled
 from ..utils.sources import SourceDocument
+from ..utils.structured_output import structured_output
 from ._publication import PublicationJournal
 from .config import EvolutionConfig
 from .history import (
@@ -340,7 +341,7 @@ class EvolutionService:
             messages=[Msg.system(prompt), Msg.user(content)],
             max_tokens=self.config.output_budget_tokens,
             temperature=0,
-            response_format="json_object",
+            response_format=structured_output(_SkillResponse),
         )
 
     def _parse(self, response: LLMResponse) -> tuple[_SkillResponse, str | None]:
@@ -581,6 +582,9 @@ class EvolutionService:
         """B 重读当前文件与领域说明，不把当前磁盘值当作历史采用值。"""
         contract = (
             "只返回本次目标的一项 prompt 修订、一组 config 赋值或 no-change，并说明原因。\n"
+            "action 必须匹配 targets 中的 kind；config/system 使用 "
+            '{"action":"config","assignments":{"system":"完整新正文"},"reason":"原因"}。'
+            "system 是 config 字段，不是名为 system 的 prompt；prompt 才使用 target/body。\n"
             "模型不返回文件路径，不扩大开放范围；只返回符合以下 JSON Schema 的 JSON。\n"
             + json.dumps(revision_response_schema(), ensure_ascii=False)
         )
