@@ -1,5 +1,4 @@
 """配置中 Python 可调用引用的唯一导入边界。"""
-
 from collections.abc import Callable
 from importlib import import_module
 from typing import Any

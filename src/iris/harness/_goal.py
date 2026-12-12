@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING, Any, cast
 from ..agents import AgentConfig
 from ..exceptions import IrisConfigError, IrisGoalConflictError, IrisGoalStateError
 from ..goal import models as gm
-from ..goal.driver import GoalDriver
 from ..goal.service import GoalService
-from ..goal.session import GoalSession
+from ..goal.session import GoalDriver, GoalSession
 from ..hitl import InteractionStatus
 from ..lifecycle import AgentRunOptions, RunErrorInfo, RunEvent, RunEventKind, RunPhase, RunResult
 from ..runtime import RuntimeCursor

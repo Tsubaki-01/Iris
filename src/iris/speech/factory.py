@@ -1,34 +1,57 @@
-"""在唯一启用开关和凭据边界装配语音客户端。"""
-
-from typing import cast
+"""按配置构建语音客户端，校验 PCM 输入并委托转录。"""
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from contextlib import aclosing
+from typing import Protocol, cast
 
 from ..config import get_config
-from ..exceptions import IrisConfigError
+from ..exceptions import IrisConfigError, IrisSpeechError
 from .adapters.dashscope_funasr import DashScopeFunASRAdapter
 from .adapters.doubao import DoubaoASRAdapter
-from .client import SpeechClient
 from .config import SpeechAdapterName, SpeechConfig
-from .protocols import SpeechAdapter
+from .models import TranscriptionEvent
 
 
-def create_speech_client(
-    config: SpeechConfig, *, api_key: str | None = None
-) -> SpeechClient | None:
-    """按已验证配置选择 adapter，构造过程不连接服务或读取音频。
+class SpeechAdapter(Protocol):
+    """将已检查的 PCM 流映射为完整文本快照。"""
+    def stream(self, audio: AsyncIterable[bytes]) -> AsyncGenerator[TranscriptionEvent, None]:
+        """返回拥有本次连接与任务的可关闭异步生成器。"""
 
-    Args:
-        config: 语音输入声明。
-        api_key: 可选显式语音凭据；提供时覆盖全局专属凭据。
+def _check_pcm_chunk(chunk: bytes) -> None:
+    if not chunk:
+        raise IrisSpeechError("PCM 音频块不能为空")
+    if len(chunk) % 2:
+        raise IrisSpeechError("PCM 音频块必须按 16-bit 采样点对齐")
 
-    Returns:
-        关闭时为 None，开启时为可复用的 SpeechClient。
+async def _checked_audio(first: bytes,
+                         remaining: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+    yield first
+    async for chunk in remaining:
+        _check_pcm_chunk(chunk)
+        yield chunk
 
-    Raises:
-        IrisConfigError: 显式 key 为空、全局配置未初始化或缺少专属凭据。
-    """
+class SpeechClient:
+    """复用 adapter 的公共转录入口，每次调用独立管理流的关闭。"""
+    def __init__(self, adapter: SpeechAdapter) -> None:
+        self._adapter = adapter
+
+    async def stream(self, audio: AsyncIterable[bytes]) -> AsyncGenerator[TranscriptionEvent, None]:
+        """惰性消费 raw PCM，并直接转发 adapter 的完整文本事件。"""
+        remaining = aiter(audio)
+        try:
+            first = await anext(remaining)
+        except StopAsyncIteration:
+            raise IrisSpeechError("PCM 音频流不能为空") from None
+        _check_pcm_chunk(first)
+        async with (aclosing(_checked_audio(first, remaining)) as checked,
+                    aclosing(self._adapter.stream(checked)) as events):
+            async for event in events:
+                yield event
+
+def create_speech_client(config: SpeechConfig, *,
+                         api_key: str | None = None) -> SpeechClient | None:
+    """按已验证配置选择 adapter，构造过程不连接服务或读取音频。"""
     if not config.enabled:
         return None
-
     adapter_name = cast(SpeechAdapterName, config.adapter)
     if api_key is not None:
         api_key = api_key.strip()
@@ -38,15 +61,7 @@ def create_speech_client(
         api_key = get_config().provider_api_keys.get(adapter_name)
         if api_key is None:
             raise IrisConfigError("缺少语音服务专属 API key", adapter=adapter_name)
-
-    # 启用字段的完整性由 SpeechConfig 保证，此处只做静态类型收窄。
-    endpoint, model = cast(str, config.endpoint), cast(str, config.model)
-    adapter: SpeechAdapter
-    if adapter_name == "doubao_asr":
-        adapter = DoubaoASRAdapter(endpoint=endpoint, model=model, api_key=api_key)
-    else:
-        adapter = DashScopeFunASRAdapter(endpoint=endpoint, model=model, api_key=api_key)
+    adapter_type = DoubaoASRAdapter if adapter_name == "doubao_asr" else DashScopeFunASRAdapter
+    adapter = adapter_type(endpoint=cast(str, config.endpoint), model=cast(str, config.model),
+                           api_key=api_key)
     return SpeechClient(adapter)
-
-
-__all__ = ["create_speech_client"]

@@ -1,541 +1,151 @@
-"""LiteLLM Chat Completions 流式响应归一化。
-
-该内部模块拉取 LiteLLM 返回的 Chat Completions chunks，聚合内容块并构造 Iris 终态事件。
-
-Example:
-    `ProviderClient.stream()` 使用本模块并只向调用方产出 `ModelStreamEvent`。
-"""
-
-# region imports
-
-from __future__ import annotations
-
+"""Chat Completions 分片校验和响应组装。"""
 import json
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Any, cast
+from collections.abc import Callable
+from typing import Any
 
-from ..exceptions import (
-    IrisProviderError,
-    IrisProviderStreamInterruptedError,
-    IrisProviderStreamProtocolError,
-)
-from ..message import (
-    ContentBlock,
-    LLMResponse,
-    ModelBlockCompleted,
-    ModelBlockDelta,
-    ModelBlockRef,
-    ModelBlockStarted,
-    ModelResponseCompleted,
-    ModelResponseFailed,
-    ModelResponseStarted,
-    ModelStreamEvent,
-    ModelStreamScope,
-    ModelUsageSnapshot,
-    ModelUsageUpdated,
-    TextBlock,
-    ToolUseBlock,
-)
-from ._stream_utils import safe_provider_error
+from .. import message as msg
+from ..exceptions import IrisProviderError, IrisProviderStreamInterruptedError
+from ..exceptions import IrisProviderStreamProtocolError as ProtocolError
+from ._stream_utils import Block, Payload, StreamAccumulator
 from ._usage import known_usage, parse_usage
 from .chat_completions import chat_reasoning_field
 
-# endregion
-# ==========================================
-#                 内部常量
-# ==========================================
-# region constants
-_AsMapping = Callable[[Any], Mapping[str, Any]]
 
-# endregion
+def _string(data: Payload, key: str) -> str:
+    value = data.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ProtocolError(f"{key} 必须是字符串")
+    return value
 
+def _tool(block: Block) -> msg.ToolUseBlock:
+    if not block.name:
+        raise ProtocolError("tool call缺少完整name")
+    try:
+        arguments = json.loads(block.snapshot)
+    except json.JSONDecodeError as exc:
+        raise ProtocolError("tool arguments不是合法JSON object") from exc
+    if not isinstance(arguments, dict):
+        raise ProtocolError("tool arguments必须是JSON object")
+    return msg.ToolUseBlock(id=block.ref.block_id, name=block.name, input=arguments)
 
-@dataclass(slots=True)
-class _BlockState:
-    """维护单个响应块在当前 provider attempt 内的累积状态。"""
-
-    block: ModelBlockRef
-    snapshot: str = ""
-    tool_name: str = ""
-    tool_arguments: str = ""
-    parsed_arguments: dict[str, Any] = field(default_factory=dict)
-    completed: bool = False
-
-
-class ChatCompletionsStreamAccumulator:
-    """将 LiteLLM Chat Completions chunks 聚合为 Iris 模型流式事件。"""
-
-    # ==========================================
-    #                 状态初始化
-    # ==========================================
-    # region
-
-    def __init__(
-        self,
-        *,
-        scope: ModelStreamScope,
-        as_mapping: _AsMapping,
-    ) -> None:
-        """初始化一次 provider stream 的内存状态。
-
-        Args:
-            scope: 本次 provider attempt 的稳定标识。
-            as_mapping: 将 LiteLLM 对象转换为只读 mapping 的边界函数。
-        """
-        self._scope = scope
-        self._as_mapping = as_mapping
-        self._next_sequence = 1
-        self._response_id = ""
-        self._model = ""
-        self._raw_object = ""
-        self._finish_reason = ""
-        self._refusal = ""
+class ChatCompletionsStreamAccumulator(StreamAccumulator):
+    """在 finish_reason 处完成块，读取尾包用量后于 EOF 结算。"""
+    def __init__(self, *, scope: msg.ModelStreamScope,
+                 as_mapping: Callable[[Any], Payload]) -> None:
+        super().__init__(scope=scope, as_mapping=as_mapping)
+        self._identity: dict[str, str] = {}
+        self._finish_reason = self._refusal = ""
         self._reasoning_field: str | None = None
-        self._usage = ModelUsageSnapshot()
-        self._usage_known = False
-        self._started = False
-        self.terminal_emitted = False
-        self._semantic_output_emitted = False
-        self._blocks: dict[tuple[str, int], _BlockState] = {}
+        self._usage: msg.ModelUsageSnapshot | None = None
+        self._tools: list[msg.ToolUseBlock] = []
+    def _object(self, data: Payload, key: str) -> Payload:
+        raw = data.get(key)
+        if raw is None:
+            return {}
+        result = self.mapping(raw)
+        if not result and raw != {}:
+            raise ProtocolError(f"{key} 不是可解析的 mapping")
+        return result
 
-    # endregion
-
-    # ==========================================
-    #                 公开接口
-    # ==========================================
-    # region
-
-    def feed(self, raw_chunk: Any) -> tuple[ModelStreamEvent, ...]:
-        """消费一个 raw chunk 并返回对应的连续 typed events。
-
-        Args:
-            raw_chunk: LiteLLM 返回的单个 Chat Completions chunk。
-
-        Returns:
-            本 chunk 产生的零个或多个 provider-neutral events。
-
-        Raises:
-            IrisProviderStreamProtocolError: chunk shape、顺序或block identity无效。
-        """
-        if self.terminal_emitted:
-            raise IrisProviderStreamProtocolError("provider terminal 后仍收到 chunk")
-
-        sequence_before = self._next_sequence
-        semantic_output_before = self._semantic_output_emitted
-        try:
-            return self._feed_chunk(raw_chunk)
-        except Exception:
-            # 一个raw chunk只在完整通过协议校验后才对consumer可见。
-            self._next_sequence = sequence_before
-            self._semantic_output_emitted = semantic_output_before
-            raise
-
-    def _feed_chunk(self, raw_chunk: Any) -> tuple[ModelStreamEvent, ...]:
-        """处理单个chunk；协议失败时由`feed()`回滚可观察计数。"""
-
-        chunk = self._as_mapping(raw_chunk)
+    def _consume(self, chunk: Payload) -> None:
         if not chunk:
-            raise IrisProviderStreamProtocolError("provider chunk 不是可解析的 mapping")
+            raise ProtocolError("provider chunk 不是可解析的 mapping")
+        for key in ("id", "model", "object"):
+            value = _string(chunk, key)
+            if value and self._identity.setdefault(key, value) != value:
+                raise ProtocolError(f"{key} 在chunks之间不一致")
+        self.response_id = self._identity.get("id", self.response_id)
+        choices = chunk.get("choices")
+        if choices is not None and (not isinstance(choices, list) or len(choices) > 1):
+            raise ProtocolError("Iris 只支持单 choice 列表")
+        choice = self.mapping(choices[0]) if choices else {}
+        if choices and (not choice or choice.get("index", 0) != 0):
+            raise ProtocolError("stream choice 必须为 index 0 的 mapping")
+        if chunk.get("usage") is not None:
+            try:
+                usage = parse_usage(self._object(chunk, "usage"), chat_completions=True)
+                self._usage = msg.ModelUsageSnapshot(**usage)
+            except (TypeError, ValueError) as exc:
+                raise ProtocolError("usage token字段无效") from exc
+        self._start()
+        if choice:
+            self._choice(choice)
+        if chunk.get("usage") is not None:
+            self._emit(msg.ModelUsageUpdated, usage=self._usage)
 
-        self._merge_response_identity(chunk)
-        choices = self._choices(chunk)
-        usage = self._usage_mapping(chunk)
-        if usage is not None:
-            self._usage = self._usage_from_mapping(usage)
-            self._usage_known = True
-        events: list[ModelStreamEvent] = []
+    def _choice(self, choice: Payload) -> None:
+        delta = self._object(choice, "delta")
+        self._refusal += _string(delta, "refusal")
+        field = chat_reasoning_field(delta)
+        if field is not None:
+            self._reasoning_field = field
+        for kind, key in (("thinking", field), ("text", "content")):
+            if key and (value := _string(delta, key)):
+                scope = self.scope
+                block_id = f"{scope.model_stream_id}:block:{scope.attempt}:{len(self.blocks)}"
+                self._append(self._block((0, kind, 0), kind, block_id), kind, value)
+        calls = delta.get("tool_calls")
+        if calls is not None:
+            if not isinstance(calls, list):
+                raise ProtocolError("tool_calls delta 必须是list")
+            for call in calls:
+                self._tool_delta(self.mapping(call))
+        reason = _string(choice, "finish_reason")
+        # 用量尾包允许空 choice，但不得再出现语义增量。
+        if self._finish_reason and (self._pending or reason):
+            raise ProtocolError("finish reason 后不得再出现语义 choice")
+        if reason:
+            self._finish_reason = reason
+            if reason in {"stop", "tool_calls"}:
+                for block in self.blocks.values():
+                    if block.ref.kind == "tool_call":
+                        self._tools.append(_tool(block))
+                    self._close(block)
 
-        if not self._started:
-            self._started = True
-            events.append(
-                ModelResponseStarted(
-                    **self._event_fields(),
-                    response_id=self._response_id_or_fallback(),
-                )
-            )
+    def _tool_delta(self, call: Payload) -> None:
+        index = call.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ProtocolError("tool call index 必须是非负整数")
+        if call.get("type") not in (None, "", "function"):
+            raise ProtocolError("只支持function tool call")
+        raw_id = _string(call, "id")
+        call_id = raw_id or f"{self.scope.model_stream_id}:tool:{self.scope.attempt}:{index}"
+        block = self._block((index, "tool_call", 0), "tool_call", call_id, call_id)
+        if raw_id and raw_id != block.ref.tool_call_id:
+            raise ProtocolError("tool call id在fragments之间不一致")
+        if block.completed:
+            raise ProtocolError("completed tool block后仍收到delta")
+        function = self.mapping(call.get("function") or {})
+        self._append(block, "tool_name", _string(function, "name"))
+        self._append(block, "tool_arguments", _string(function, "arguments"))
+    def _failure_usage(self, error: IrisProviderError) -> msg.ModelUsageSnapshot | None:
+        return self._usage.model_copy(update={"complete": True}) if self._usage else None
 
-        if choices:
-            choice = choices[0]
-            delta = self._delta(choice)
-            finish_reason = choice.get("finish_reason")
-            delta_events = self._consume_delta(delta)
-            # LiteLLM usage 尾包可能保留字段全为空的占位 choice。
-            if self._finish_reason:
-                if delta_events or (finish_reason is not None and finish_reason != ""):
-                    raise IrisProviderStreamProtocolError("finish reason 后不得再出现语义 choice")
-            else:
-                events.extend(delta_events)
-                if finish_reason is not None and finish_reason != "":
-                    if not isinstance(finish_reason, str):
-                        raise IrisProviderStreamProtocolError("finish_reason 必须是字符串")
-                    self._finish_reason = finish_reason
-                    if finish_reason in {"stop", "tool_calls"}:
-                        events.extend(self._complete_blocks())
-
-        if usage is not None:
-            events.append(ModelUsageUpdated(**self._event_fields(), usage=self._usage))
-        return tuple(events)
-
-    def finish(self) -> tuple[ModelStreamEvent, ...]:
-        """在 raw iterator EOF 后生成合法 terminal。
-
-        Returns:
-            最终完整usage事件和唯一response terminal。
-
-        Raises:
-            IrisProviderStreamInterruptedError: EOF前没有合法finish reason。
-        """
+    def finish(self) -> tuple[msg.ModelStreamEvent, ...]:
+        """仅在收到合法结束原因后将已完成块组装成响应。"""
         if self.terminal_emitted:
-            raise IrisProviderStreamProtocolError("provider terminal 已生成")
+            raise ProtocolError("provider terminal 已生成")
         if not self._finish_reason:
             raise IrisProviderStreamInterruptedError("provider stream 在 finish reason 前结束")
-
         if self._refusal:
             raise IrisProviderError("Chat 拒绝生成回答", status="refusal")
         if self._finish_reason not in {"stop", "tool_calls"}:
             raise IrisProviderError("Chat stream 响应未完成", status=self._finish_reason)
-
-        completed_usage = self._usage.model_copy(update={"complete": True})
-        self._usage = completed_usage
-        events: list[ModelStreamEvent] = [
-            ModelUsageUpdated(**self._event_fields(), usage=completed_usage)
-        ]
-        self.terminal_emitted = True
-        events.append(
-            ModelResponseCompleted(
-                **self._event_fields(),
-                response=self._build_response(),
-                semantic_output_emitted=self._semantic_output_emitted,
-            )
-        )
-        return tuple(events)
-
-    def failure_events(self, error: IrisProviderError) -> tuple[ModelStreamEvent, ...]:
-        """失败仍交付已知的最终 usage，供 runtime 结算一次。"""
-        events: list[ModelStreamEvent] = []
-        if self._usage_known:
-            events.append(
-                ModelUsageUpdated(
-                    **self._event_fields(),
-                    usage=self._usage.model_copy(update={"complete": True}),
-                )
-            )
-        events.append(self.fail(error))
-        return tuple(events)
-
-    def fail(self, error: IrisProviderError) -> ModelResponseFailed:
-        """把 provider异常转换为唯一安全失败terminal。
-
-        Args:
-            error: 已归一化到 Iris provider领域的异常。
-
-        Returns:
-            不包含raw异常详情的失败事件。
-        """
-        if self.terminal_emitted:
-            raise IrisProviderStreamProtocolError("provider terminal 已生成")
-        self.terminal_emitted = True
-        return ModelResponseFailed(
-            **self._event_fields(),
-            error=safe_provider_error(error),
-            semantic_output_emitted=self._semantic_output_emitted,
-        )
-
-    # endregion
-
-    # ==========================================
-    #                 内部辅助
-    # ==========================================
-    # region
-
-    def _merge_response_identity(self, chunk: Mapping[str, Any]) -> None:
-        """合并并校验跨chunk稳定的response identity。"""
-        for field_name, attribute_name in (
-            ("id", "_response_id"),
-            ("model", "_model"),
-            ("object", "_raw_object"),
-        ):
-            value = chunk.get(field_name)
-            if value is None or value == "":
-                continue
-            if not isinstance(value, str):
-                raise IrisProviderStreamProtocolError(f"{field_name} 必须是字符串")
-            current = getattr(self, attribute_name)
-            if current and current != value:
-                raise IrisProviderStreamProtocolError(f"{field_name} 在chunks之间不一致")
-            setattr(self, attribute_name, value)
-
-    def _choices(self, chunk: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-        """读取且校验单choice Chat Completions stream。"""
-        raw_choices = chunk.get("choices", [])
-        if raw_choices is None:
-            return []
-        if not isinstance(raw_choices, list):
-            raise IrisProviderStreamProtocolError("choices 必须是list")
-        if len(raw_choices) > 1:
-            raise IrisProviderStreamProtocolError("Iris只支持单choice stream")
-        choices = [self._as_mapping(item) for item in raw_choices]
-        if any(not item for item in choices):
-            raise IrisProviderStreamProtocolError("choice 不是可解析的mapping")
-        if choices:
-            choice_index = choices[0].get("index", 0)
-            if choice_index != 0:
-                raise IrisProviderStreamProtocolError("stream choice index 必须为0")
-        return choices
-
-    def _usage_mapping(self, chunk: Mapping[str, Any]) -> Mapping[str, Any] | None:
-        """读取可选usage mapping。"""
-        raw_usage = chunk.get("usage")
-        if raw_usage is None:
-            return None
-        usage = self._as_mapping(raw_usage)
-        if not usage and raw_usage != {}:
-            raise IrisProviderStreamProtocolError("usage 不是可解析的mapping")
-        return usage
-
-    def _delta(self, choice: Mapping[str, Any]) -> Mapping[str, Any]:
-        """读取choice delta mapping。"""
-        raw_delta = choice.get("delta")
-        if raw_delta is None:
-            return {}
-        delta = self._as_mapping(raw_delta)
-        if not delta and raw_delta not in ({}, None):
-            raise IrisProviderStreamProtocolError("choice delta 不是可解析的mapping")
-        return delta
-
-    def _consume_delta(self, delta: Mapping[str, Any]) -> list[ModelStreamEvent]:
-        """按固定语义顺序消费thinking、text与tool-call fragments。"""
-        events: list[ModelStreamEvent] = []
-        refusal = delta.get("refusal")
-        if refusal is not None:
-            if not isinstance(refusal, str):
-                raise IrisProviderStreamProtocolError("refusal delta 必须是字符串")
-            self._refusal += refusal
-        reasoning_field = chat_reasoning_field(delta)
-        reasoning = delta[reasoning_field] if reasoning_field is not None else None
-        if reasoning_field is not None:
-            self._reasoning_field = reasoning_field
-        if reasoning is not None:
-            if not isinstance(reasoning, str):
-                raise IrisProviderStreamProtocolError("reasoning delta 必须是字符串")
-            if reasoning:
-                events.extend(self._append_text_delta("thinking", reasoning))
-
-        content = delta.get("content")
-        if content is not None:
-            if not isinstance(content, str):
-                raise IrisProviderStreamProtocolError("content delta 必须是字符串")
-            if content:
-                events.extend(self._append_text_delta("text", content))
-
-        raw_tool_calls = delta.get("tool_calls")
-        if raw_tool_calls is not None:
-            if not isinstance(raw_tool_calls, list):
-                raise IrisProviderStreamProtocolError("tool_calls delta 必须是list")
-            for raw_tool_call in raw_tool_calls:
-                events.extend(self._consume_tool_delta(self._as_mapping(raw_tool_call)))
-        return events
-
-    def _append_text_delta(
-        self,
-        kind: str,
-        delta: str,
-    ) -> list[ModelStreamEvent]:
-        """追加text或thinking channel并返回对应events。"""
-        key = (kind, 0)
-        state = self._blocks.get(key)
-        events: list[ModelStreamEvent] = []
-        if state is None:
-            block = self._new_block(kind=kind)
-            state = _BlockState(block=block)
-            self._blocks[key] = state
-            events.append(ModelBlockStarted(**self._event_fields(), block=block))
-        if state.completed:
-            raise IrisProviderStreamProtocolError("completed block 后仍收到delta")
-        state.snapshot += delta
-        self._semantic_output_emitted = True
-        events.append(
-            ModelBlockDelta(
-                **self._event_fields(),
-                block=state.block,
-                channel="thinking" if kind == "thinking" else "text",
-                delta=delta,
-                snapshot=state.snapshot,
-            )
-        )
-        return events
-
-    def _consume_tool_delta(
-        self,
-        tool_call: Mapping[str, Any],
-    ) -> list[ModelStreamEvent]:
-        """追加一个function tool-call fragment。"""
-        if not tool_call:
-            raise IrisProviderStreamProtocolError("tool call不是可解析的mapping")
-        provider_index = tool_call.get("index")
-        if isinstance(provider_index, bool) or not isinstance(provider_index, int):
-            raise IrisProviderStreamProtocolError("tool call index必须是整数")
-        if provider_index < 0:
-            raise IrisProviderStreamProtocolError("tool call index不得为负数")
-        tool_type = tool_call.get("type")
-        if tool_type not in {None, "", "function"}:
-            raise IrisProviderStreamProtocolError("只支持function tool call")
-
-        key = ("tool_call", provider_index)
-        state = self._blocks.get(key)
-        events: list[ModelStreamEvent] = []
-        raw_call_id = tool_call.get("id")
-        if raw_call_id is not None and not isinstance(raw_call_id, str):
-            raise IrisProviderStreamProtocolError("tool call id必须是字符串")
-        if state is None:
-            call_id = raw_call_id or (
-                f"{self._scope.model_stream_id}:tool:{self._scope.attempt}:{provider_index}"
-            )
-            block = self._new_block(
-                kind="tool_call",
-                block_id=call_id,
-                tool_call_id=call_id,
-            )
-            state = _BlockState(block=block)
-            self._blocks[key] = state
-            events.append(ModelBlockStarted(**self._event_fields(), block=block))
-        elif raw_call_id and raw_call_id != state.block.tool_call_id:
-            raise IrisProviderStreamProtocolError("tool call id在fragments之间不一致")
-        if state.completed:
-            raise IrisProviderStreamProtocolError("completed tool block后仍收到delta")
-
-        function = self._as_mapping(tool_call.get("function") or {})
-        name_delta = function.get("name")
-        argument_delta = function.get("arguments")
-        for field_name, value in (("name", name_delta), ("arguments", argument_delta)):
-            if value is not None and not isinstance(value, str):
-                raise IrisProviderStreamProtocolError(f"tool function {field_name}必须是字符串")
-        if name_delta:
-            state.tool_name += name_delta
-            self._semantic_output_emitted = True
-            events.append(
-                ModelBlockDelta(
-                    **self._event_fields(),
-                    block=state.block,
-                    channel="tool_name",
-                    delta=name_delta,
-                    snapshot=state.tool_name,
-                )
-            )
-        if argument_delta:
-            state.tool_arguments += argument_delta
-            self._semantic_output_emitted = True
-            events.append(
-                ModelBlockDelta(
-                    **self._event_fields(),
-                    block=state.block,
-                    channel="tool_arguments",
-                    delta=argument_delta,
-                    snapshot=state.tool_arguments,
-                )
-            )
-        return events
-
-    def _complete_blocks(self) -> list[ModelStreamEvent]:
-        """按source order完成所有已开始的blocks。"""
-        events: list[ModelStreamEvent] = []
-        for state in self._blocks.values():
-            if state.completed:
-                continue
-            if state.block.kind == "tool_call":
-                self._validate_completed_tool(state)
-            state.completed = True
-            events.append(ModelBlockCompleted(**self._event_fields(), block=state.block))
-        return events
-
-    def _validate_completed_tool(self, state: _BlockState) -> None:
-        """在block completion边界验证完整tool name与JSON object arguments。"""
-        if not state.tool_name:
-            raise IrisProviderStreamProtocolError("tool call缺少完整name")
-        if not state.tool_arguments:
-            raise IrisProviderStreamProtocolError("tool call缺少完整arguments")
-        try:
-            arguments = json.loads(state.tool_arguments)
-        except json.JSONDecodeError as exc:
-            raise IrisProviderStreamProtocolError("tool arguments不是合法JSON object") from exc
-        if not isinstance(arguments, dict):
-            raise IrisProviderStreamProtocolError("tool arguments必须是JSON object")
-        state.parsed_arguments = arguments
-
-    def _new_block(
-        self,
-        *,
-        kind: str,
-        block_id: str | None = None,
-        tool_call_id: str | None = None,
-    ) -> ModelBlockRef:
-        """按首次出现顺序分配稳定block identity。"""
-        index = len(self._blocks)
-        stable_block_id = block_id or (
-            f"{self._scope.model_stream_id}:block:{self._scope.attempt}:{index}"
-        )
-        return ModelBlockRef(
-            index=index,
-            block_id=stable_block_id,
-            kind=kind,
-            tool_call_id=tool_call_id,
-        )
-
-    def _build_response(self) -> LLMResponse:
-        """从已完成的块构造响应，复用完成边界解析的工具参数。"""
-        blocks = self._blocks.values()
-        text = "".join(state.snapshot for state in blocks if state.block.kind == "text")
-        reasoning = "".join(state.snapshot for state in blocks if state.block.kind == "thinking")
-        content: list[ContentBlock] = [TextBlock(text=text)] if text else []
-        content.extend(
-            ToolUseBlock(
-                id=cast(str, state.block.tool_call_id),
-                name=state.tool_name,
-                input=state.parsed_arguments,
-            )
-            for state in blocks
-            if state.block.kind == "tool_call"
-        )
-        raw_object = self._raw_object.removesuffix(".chunk")
-        metadata: dict[str, Any] = {"raw_object": raw_object or "chat.completion"}
+        raw = self._identity.get("object", "").removesuffix(".chunk")
+        metadata: dict[str, Any] = {"raw_object": raw or "chat.completion"}
         if self._reasoning_field is not None:
             metadata["chat_completions"] = {"reasoning_field": self._reasoning_field}
-        return LLMResponse(
-            provider=self._scope.provider,
-            id=self._response_id_or_fallback(),
-            model=self._model or self._scope.model,
-            content=content,
-            finish_reason="tool_calls"
-            if any(isinstance(block, ToolUseBlock) for block in content)
-            else "stop",
-            **known_usage(self._usage),
-            reasoning=reasoning,
-            metadata=metadata,
-        )
-
-    def _usage_from_mapping(self, usage: Mapping[str, Any]) -> ModelUsageSnapshot:
-        """把provider usage mapping转换为typed snapshot。"""
-        try:
-            return ModelUsageSnapshot(**parse_usage(usage, chat_completions=True))
-        except (TypeError, ValueError) as exc:
-            raise IrisProviderStreamProtocolError("usage token字段无效") from exc
-
-    def _response_id_or_fallback(self) -> str:
-        """返回provider response id或attempt-local稳定fallback。"""
-        return self._response_id or (
-            f"{self._scope.model_stream_id}:response:{self._scope.attempt}"
-        )
-
-    def _event_fields(self) -> dict[str, Any]:
-        """分配下一个连续provider sequence及aware UTC时间。"""
-        fields: dict[str, Any] = {
-            "scope": self._scope,
-            "sequence": self._next_sequence,
-            "occurred_at": datetime.now(UTC),
-        }
-        self._next_sequence += 1
-        return fields
-
-    # endregion
+        text = self.blocks.get((0, "text", 0))
+        thinking = self.blocks.get((0, "thinking", 0))
+        content: list[msg.ContentBlock] = [msg.TextBlock(text=text.snapshot)] if text else []
+        content.extend(self._tools)
+        self._complete(msg.LLMResponse(
+            provider=self.scope.provider, id=self.response_id,
+            model=self._identity.get("model", self.scope.model), content=content,
+            finish_reason="tool_calls" if self._tools else "stop", metadata=metadata,
+            reasoning=thinking.snapshot if thinking else "",
+            **(known_usage(self._usage) if self._usage else {}),
+        ))
+        return self._publish()

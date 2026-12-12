@@ -1,55 +1,34 @@
-"""Chat Completions 协议适配。
-
-将 Iris 逻辑请求编码为 Chat Completions 参数，通过 LiteLLM 调用，
-并统一解析响应、重放推理字段和投影本地 token 计量输入。
-"""
-
-# region imports
-from __future__ import annotations
-
+"""Chat Completions 协议适配。"""
 import json
 from collections.abc import Mapping
 from typing import Any
 
 import litellm
 
+from .. import message as msg
 from ..exceptions import IrisProviderError
-from ..message import (
-    ContentBlock,
-    ImageBlock,
-    LLMRequest,
-    LLMResponse,
-    Msg,
-    Role,
-    TextBlock,
-    ToolResultBlock,
-    ToolUseBlock,
-)
 from ..message.llm import ResponseFormat
 from ._images import image_data_url
 from ._tool_encoding import chat_tool_choice, chat_tools
 from ._usage import parse_usage
 
-# endregion
-
 
 class ChatCompletionsMapper:
     """在 Iris 消息与 Chat Completions 消息格式之间转换。"""
-
-    def format_messages(self, messages: list[Msg]) -> list[dict[str, Any]]:
+    def format_messages(self, messages: list[msg.Msg]) -> list[dict[str, Any]]:
         """转换完整历史；整组工具回执结束后追加该组图片。"""
         result: list[dict[str, Any]] = []
         pending_calls: dict[str, str] = {}
         tool_images: list[dict[str, Any]] = []
-        for msg in messages:
-            if msg.tool_calls:
-                pending_calls = {block.id: block.name for block in msg.tool_calls}
-            if not msg.tool_results:
-                result.extend(self._format_message(msg))
+        for turn in messages:
+            if turn.tool_calls:
+                pending_calls = {block.id: block.name for block in turn.tool_calls}
+            if not turn.tool_results:
+                result.append(self._format_message(turn))
                 continue
-            for block in msg.tool_results:
-                receipt = self._format_tool_result(block)
-                images = [part for part in block.content if isinstance(part, ImageBlock)]
+            for block in turn.tool_results:
+                receipt = {"role": "tool", "tool_call_id": block.tool_use_id, "content": block.text}
+                images = [part for part in block.content if isinstance(part, msg.ImageBlock)]
                 if images:
                     tool_name = block.name or pending_calls.get(block.tool_use_id, "")
                     source = f"[tool images: name={tool_name}, call_id={block.tool_use_id}]"
@@ -63,39 +42,27 @@ class ChatCompletionsMapper:
                 tool_images = []
         return result
 
-    def _format_message(self, msg: Msg) -> list[dict[str, Any]]:
-        """转换单条 Iris 消息为 Chat Completions message。"""
-        item: dict[str, Any] = {"role": msg.role, "content": msg.text}
-        if msg.role is Role.USER and any(isinstance(block, ImageBlock) for block in msg.blocks):
+    def _format_message(self, turn: msg.Msg) -> dict[str, Any]:
+        item: dict[str, Any] = {"role": turn.role, "content": turn.text}
+        if turn.role is msg.Role.USER and any(isinstance(b, msg.ImageBlock) for b in turn.blocks):
             item["content"] = [
                 _image_part(block)
-                if isinstance(block, ImageBlock)
+                if isinstance(block, msg.ImageBlock)
                 else {"type": "text", "text": block.text}
-                for block in msg.blocks
-                if isinstance(block, (TextBlock, ImageBlock))
+                for block in turn.blocks
+                if isinstance(block, (msg.TextBlock, msg.ImageBlock))
             ]
-        replay = msg.metadata.get("chat_completions")
-        if msg.role is Role.ASSISTANT and replay is not None:
-            item[replay["reasoning_field"]] = msg.metadata.get("reasoning", "")
-        if msg.sender and msg.role == Role.USER:
-            item["name"] = msg.sender
-        if msg.tool_calls:
-            item["tool_calls"] = [self._format_tool_call(block) for block in msg.tool_calls]
-        return [item]
-
-    def _format_tool_result(self, block: ToolResultBlock) -> dict[str, Any]:
-        """转换工具结果块为 Chat Completions tool message。"""
+        replay = turn.metadata.get("chat_completions")
+        if turn.role is msg.Role.ASSISTANT and replay is not None:
+            item[replay["reasoning_field"]] = turn.metadata.get("reasoning", "")
+        if turn.sender and turn.role == msg.Role.USER:
+            item["name"] = turn.sender
+        if turn.tool_calls:
+            item["tool_calls"] = [self._format_tool_call(block) for block in turn.tool_calls]
+        return item
+    def _format_tool_call(self, block: msg.ToolUseBlock) -> dict[str, Any]:
         return {
-            "role": "tool",
-            "tool_call_id": block.tool_use_id,
-            "content": block.text,
-        }
-
-    def _format_tool_call(self, block: ToolUseBlock) -> dict[str, Any]:
-        """转换工具调用块为 Chat Completions function tool call。"""
-        return {
-            "id": block.id,
-            "type": "function",
+            "id": block.id, "type": "function",
             "function": {
                 "name": block.name,
                 "arguments": json.dumps(block.input, ensure_ascii=False, separators=(",", ":")),
@@ -103,25 +70,19 @@ class ChatCompletionsMapper:
         }
 
     def content_blocks_from_chat_message(
-        self,
-        message: Mapping[str, Any],
-    ) -> list[ContentBlock]:
+        self, message: Mapping[str, Any],
+    ) -> list[msg.ContentBlock]:
         """从 Chat Completions message 中提取 Iris 内容块。"""
-        blocks: list[ContentBlock] = []
+        blocks: list[msg.ContentBlock] = []
         content = message.get("content")
         if isinstance(content, str) and content:
-            blocks.append(TextBlock(text=content))
+            blocks.append(msg.TextBlock(text=content))
         for tool_call in message.get("tool_calls") or []:
             function = tool_call.get("function") or {}
-            blocks.append(
-                ToolUseBlock(
-                    id=str(tool_call.get("id") or ""),
-                    name=str(function.get("name") or ""),
-                    input=self._parse_arguments(function.get("arguments")),
-                )
-            )
+            blocks.append(msg.ToolUseBlock(id=str(tool_call.get("id") or ""),
+                                       name=str(function.get("name") or ""),
+                                       input=self._parse_arguments(function.get("arguments"))))
         return blocks
-
     def _parse_arguments(self, arguments: Any) -> dict[str, Any]:
         """在 provider 边界解析完整工具参数，不交付无效工具。"""
         try:
@@ -132,7 +93,7 @@ class ChatCompletionsMapper:
             raise IrisProviderError("Chat 工具参数必须是 JSON object")
         return parsed
 
-    def parse_response(self, data: Mapping[str, Any], *, provider: str) -> LLMResponse:
+    def parse_response(self, data: Mapping[str, Any], *, provider: str) -> msg.LLMResponse:
         """归一化成功终态，失败保留用量且不返回工具意图。"""
         usage = data.get("usage") or {}
         tokens = parse_usage(usage, chat_completions=True)
@@ -152,7 +113,7 @@ class ChatCompletionsMapper:
         try:
             blocks = self.content_blocks_from_chat_message(message)
             for block in blocks:
-                if isinstance(block, ToolUseBlock) and (not block.id or not block.name):
+                if isinstance(block, msg.ToolUseBlock) and (not block.id or not block.name):
                     raise IrisProviderError("Chat 工具调用缺少有效身份")
         except (IrisProviderError, KeyError, TypeError, ValueError) as exc:
             raise IrisProviderError("Chat 响应内容无效", **context) from exc
@@ -160,24 +121,17 @@ class ChatCompletionsMapper:
         metadata = {"raw_object": data.get("object") or "chat.completion"}
         if reasoning_field is not None:
             metadata["chat_completions"] = {"reasoning_field": reasoning_field}
-        return LLMResponse(
-            provider=provider,
-            id=str(data.get("id") or ""),
-            model=str(data.get("model") or ""),
+        return msg.LLMResponse(
+            provider=provider, id=str(data.get("id") or ""), model=str(data.get("model") or ""),
             content=blocks,
             finish_reason="tool_calls"
-            if any(isinstance(block, ToolUseBlock) for block in blocks)
-            else "stop",
-            reasoning=message[reasoning_field] if reasoning_field is not None else "",
-            metadata=metadata,
-            **tokens,
+            if any(isinstance(block, msg.ToolUseBlock) for block in blocks)
+            else "stop", reasoning=message[reasoning_field] if reasoning_field is not None else "",
+            metadata=metadata, **tokens,
         )
 
-
-def _image_part(block: ImageBlock) -> dict[str, Any]:
-    """将已准备图片引用编码为 Chat 图片内容块。"""
+def _image_part(block: msg.ImageBlock) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": image_data_url(block), "detail": "high"}}
-
 
 def chat_response_format(response_format: ResponseFormat) -> dict[str, Any]:
     """将逻辑输出模式编码为 Chat response_format。"""
@@ -185,15 +139,12 @@ def chat_response_format(response_format: ResponseFormat) -> dict[str, Any]:
         return {"type": response_format}
     return {"type": "json_schema", "json_schema": dict(response_format)}
 
-
-class ChatCompletionsAdapter:
+class ChatCompletionsAdapter(ChatCompletionsMapper):
     """固定的 Chat Completions 编码、调用和计量适配。"""
-
-    def encode_request(self, request: LLMRequest, *, transport: str) -> dict[str, Any]:
+    def encode_request(self, request: msg.LLMRequest, *, transport: str) -> dict[str, Any]:
         """生成 Chat Completions 参数；传输 provider 路由由 client 交给 LiteLLM。"""
-        kwargs: dict[str, Any] = {
-            "messages": ChatCompletionsMapper().format_messages(request.messages)
-        }
+        kwargs: dict[str,
+                     Any] = {"messages": self.format_messages(request.messages)}
         if request.tools:
             kwargs["tools"] = chat_tools(request.tools)
         if request.tool_choice is not None:
@@ -207,31 +158,19 @@ class ChatCompletionsAdapter:
         if request.stream:
             kwargs["stream_options"] = {"include_usage": True}
         return kwargs
-
     async def invoke(self, kwargs: dict[str, Any]) -> Any:
         """通过 LiteLLM 调用 Chat Completions，协议在 client 构造时已确定。"""
         return await litellm.acompletion(**kwargs)
-
-    def parse_response(self, data: Mapping[str, Any], *, provider: str) -> LLMResponse:
-        """解析完整 Chat 响应。"""
-        return ChatCompletionsMapper().parse_response(data, provider=provider)
-
-    def token_count_projection(self, request: LLMRequest, *, transport: str) -> dict[str, Any]:
+    def token_count_projection(self, request: msg.LLMRequest, *, transport: str) -> dict[str, Any]:
         """使用实际 Chat messages、工具和选择生成本地计量输入。"""
         kwargs = self.encode_request(request, transport=transport)
-        return {
-            "messages": kwargs["messages"],
-            "tools": kwargs.get("tools", []),
-            "tool_choice": kwargs.get("tool_choice"),
-        }
-
+        return {"messages": kwargs["messages"], "tools": kwargs.get("tools", []),
+                "tool_choice": kwargs.get("tool_choice")}
     def format_for_count(self, response_format: ResponseFormat) -> dict[str, Any]:
         """返回实际结构化输出格式，供本地计量。"""
         return chat_response_format(response_format)
 
-
 def chat_reasoning_field(message: Mapping[str, Any]) -> str | None:
     """标识 Chat 原生 reasoning 字段，只存来源不复制推理正文。"""
-    return next(
-        (key for key in ("reasoning_content", "reasoning") if message.get(key) is not None), None
-    )
+    return next((key for key in ("reasoning_content", "reasoning") if message.get(key) is not None),
+                None)

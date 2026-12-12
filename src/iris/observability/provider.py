@@ -1,235 +1,148 @@
 """保持 provider 能力和业务结果的内部模型观测包装。"""
-
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Mapping
-from typing import cast
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from opentelemetry import context
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, SpanKind
 
+from .. import message as msg
 from ..exceptions import IrisProviderError
-from ..message import (
-    LLMRequest,
-    LLMResponse,
-    ModelResponseCancelled,
-    ModelResponseCompleted,
-    ModelResponseFailed,
-    ModelResponseStarted,
-    ModelStreamEvent,
-    ModelUsageSnapshot,
-    ModelUsageUpdated,
-)
+from ..providers._usage import known_usage
 from ..providers.protocols import CompletionProvider, StreamingProvider, streaming_provider_for
 from .service import Observability
 
 logger = logging.getLogger(__name__)
 
-
-def observe_provider(
-    provider: CompletionProvider, observability: Observability
-) -> CompletionProvider:
+def observe_provider(provider: CompletionProvider,
+                     observability: Observability) -> CompletionProvider:
     """在启用时保留原 provider 的 complete-only 或 streaming 能力。"""
     if not observability.enabled:
         return provider
     streaming = streaming_provider_for(provider)
     if streaming is not None:
-        return _StreamingProvider(provider, streaming, observability)
+        return _StreamingProvider(provider, observability, streaming)
     return _CompletionProvider(provider, observability)
 
+@dataclass(slots=True)
+class _Call:
+    """完整响应与流式调用共用的观测结果，首个终态决定结局。"""
+    obs: Observability
+    span: Span
+    truncated: tuple[str, ...]
+    outcome: str | None = None
+    usage: Mapping[str, int] | None = None
 
-def _chat_span(obs: Observability, request: LLMRequest, parent: Context | None = None) -> Span:
-    """创建模型请求区间，流式调用沿用创建时的父上下文。"""
-    return obs.start_span(
-        f"chat {request.model}",
-        kind=SpanKind.CLIENT,
-        context=parent,
+    def complete(self, response: msg.LLMResponse) -> None:
+        """记录完整响应，已有用量快照优先。"""
+        self.outcome = "completed"
+        if self.usage is None:
+            self.usage = known_usage(response)
+        values: dict[str, str | tuple[str, ...]] = {
+            "gen_ai.provider.name": response.provider, "gen_ai.response.id": response.id,
+            "gen_ai.response.model": response.model,
+        }
+        if response.finish_reason:
+            values["gen_ai.response.finish_reasons"] = (response.finish_reason,)
+        self.obs.attributes(self.span, {k: v for k, v in values.items() if v})
+        self.obs.record_response(self.span, response, truncated_fields=self.truncated)
+    def fail(self, error: Exception | str) -> None:
+        """只在尚无终态时记录失败。"""
+        if self.outcome is None:
+            self.outcome = "failed"
+            self.obs.error(self.span, error)
+
+@contextmanager
+def _chat(obs: Observability, request: msg.LLMRequest,
+          parent: Context | None = None) -> Iterator[_Call]:
+    span = obs.start_span(
+        f"chat {request.model}", kind=SpanKind.CLIENT, context=parent,
         attributes={"gen_ai.operation.name": "chat", "gen_ai.request.model": request.model},
     )
+    call = _Call(obs, span, obs.record_request(span, request))
+    try:
+        yield call
+    except asyncio.CancelledError:
+        call.outcome = call.outcome or "cancelled"
+        raise
+    except Exception as error:
+        call.fail(error)
+        if isinstance(error, IrisProviderError) and error.context.get("usage") is not None:
+            call.usage = error.context["usage"]
+        raise
+    finally:
+        obs.attributes(span, {"iris.model.outcome": call.outcome or "abandoned"})
+        if call.usage is not None:
+            keys = ("input_tokens", "output_tokens")
+            usage = {f"gen_ai.usage.{k}": call.usage[k] for k in keys if k in call.usage}
+            obs.attributes(span, usage)
+        obs.end_span(span)
 
-
-def _error_usage(error: Exception) -> Mapping[str, int] | None:
-    """只读取提供方异常显式报告的用量。"""
-    return (
-        cast(Mapping[str, int] | None, error.context.get("usage"))
-        if isinstance(error, IrisProviderError)
-        else None
-    )
-
-
-def _usage(
-    observability: Observability,
-    span: Span,
-    value: LLMResponse | ModelUsageSnapshot | Mapping[str, int],
-) -> None:
-    """仅投影当前 typed 响应或失败字典明确给出的计数。"""
-    if isinstance(value, Mapping):
-        attributes = {
-            f"gen_ai.usage.{name}": value[name]
-            for name in ("input_tokens", "output_tokens")
-            if name in value
-        }
-    else:
-        attributes = {}
-        if "input_tokens" in value.model_fields_set:
-            attributes["gen_ai.usage.input_tokens"] = value.input_tokens
-        if "output_tokens" in value.model_fields_set:
-            attributes["gen_ai.usage.output_tokens"] = value.output_tokens
-    observability.attributes(span, attributes)
-
-
-def _response(
-    observability: Observability,
-    span: Span,
-    response: LLMResponse,
-    *,
-    truncated_fields: tuple[str, ...],
-) -> None:
-    """投影 provider 已返回的身份与结束原因，不推断路由标签。"""
-    attributes: dict[str, str | tuple[str, ...]] = {}
-    if response.provider:
-        attributes["gen_ai.provider.name"] = response.provider
-    if response.id:
-        attributes["gen_ai.response.id"] = response.id
-    if response.model:
-        attributes["gen_ai.response.model"] = response.model
-    if response.finish_reason:
-        attributes["gen_ai.response.finish_reasons"] = (response.finish_reason,)
-    observability.attributes(span, attributes)
-    observability.record_response(span, response, truncated_fields=truncated_fields)
-
-
+@dataclass(slots=True)
 class _CompletionProvider:
-    """记录单次非流式请求；估算仍直接由原 provider 执行。"""
-
-    def __init__(self, provider: CompletionProvider, observability: Observability) -> None:
-        self._provider = provider
-        self._observability = observability
-
-    def estimate_input_tokens(self, request: LLMRequest) -> int:
+    """观测非流式请求，直接委托本地估算。"""
+    provider: CompletionProvider
+    obs: Observability
+    def estimate_input_tokens(self, request: msg.LLMRequest) -> int:
         """不采集纯本地估算。"""
-        return self._provider.estimate_input_tokens(request)
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """记录一次真实调用，原样返回响应或传播业务异常与取消。"""
-        obs = self._observability
-        span = _chat_span(obs, request)
-        try:
-            truncated_fields = obs.record_request(span, request)
-            with obs.use_span(span):
-                response = await self._provider.complete(request)
-            _response(obs, span, response, truncated_fields=truncated_fields)
-            _usage(obs, span, response)
-            obs.attributes(span, {"iris.model.outcome": "completed"})
+        return self.provider.estimate_input_tokens(request)
+    async def complete(self, request: msg.LLMRequest) -> msg.LLMResponse:
+        """在专属区间内等待模型。"""
+        with _chat(self.obs, request) as call:
+            with self.obs.use_span(call.span):
+                response = await self.provider.complete(request)
+            call.complete(response)
             return response
-        except asyncio.CancelledError:
-            obs.attributes(span, {"iris.model.outcome": "cancelled"})
-            raise
-        except Exception as error:
-            obs.attributes(span, {"iris.model.outcome": "failed"})
-            obs.error(span, error)
-            if (reported_usage := _error_usage(error)) is not None:
-                _usage(obs, span, reported_usage)
-            raise
-        finally:
-            obs.end_span(span)
 
-
+@dataclass(slots=True)
 class _StreamingProvider(_CompletionProvider):
-    """让流存续跨越 yield，但只在实际 provider 操作中激活模型 context。"""
-
-    def __init__(
-        self,
-        provider: CompletionProvider,
-        streaming: StreamingProvider,
-        observability: Observability,
-    ) -> None:
-        super().__init__(provider, observability)
-        self._streaming = streaming
-
-    def stream(self, request: LLMRequest) -> AsyncIterator[ModelStreamEvent]:
-        """同步捕获创建位置的 context，延迟到首次消费才调用 provider。"""
+    """在拉取和关闭时激活模型区间，交付事件前恢复调用方上下文。"""
+    streaming: StreamingProvider
+    def stream(self, request: msg.LLMRequest) -> AsyncIterator[msg.ModelStreamEvent]:
+        """在调用时冻结父上下文。"""
         return self._stream(request, context.get_current())
 
-    async def _stream(
-        self, request: LLMRequest, parent: Context
-    ) -> AsyncIterator[ModelStreamEvent]:
-        """原样转交事件并在结束时记录最后已知用量与实际终态。"""
-        obs = self._observability
-        span = _chat_span(obs, request, parent)
-        outcome: str | None = None
-        usage: LLMResponse | ModelUsageSnapshot | Mapping[str, int] | None = None
-        events: AsyncIterator[ModelStreamEvent] | None = None
-        scope_recorded = False
-        try:
-            truncated_fields = obs.record_request(span, request)
+    async def _stream(self, request: msg.LLMRequest,
+                      parent: Context) -> AsyncIterator[msg.ModelStreamEvent]:
+        obs = self.obs
+        with _chat(obs, request, parent) as call:
+            span = call.span
             with obs.use_span(span, context=parent):
-                events = self._streaming.stream(request)
-            while True:
-                try:
-                    with obs.use_span(span, context=parent):
-                        event = await anext(events)
-                except StopAsyncIteration:
-                    if outcome is None:
-                        outcome = "failed"
-                        obs.error(span, "Provider stream ended without a terminal event")
-                    break
-                if not scope_recorded:
-                    obs.attributes(
-                        span,
-                        {
-                            "gen_ai.provider.name": event.scope.provider,
-                            "gen_ai.response.model": event.scope.model,
-                            "iris.model_stream.id": event.scope.model_stream_id,
-                        },
-                    )
-                    scope_recorded = True
-                if isinstance(event, ModelResponseStarted):
-                    obs.attributes(span, {"gen_ai.response.id": event.response_id})
-                elif isinstance(event, ModelUsageUpdated):
-                    usage = event.usage
-                elif outcome is None:
-                    if isinstance(event, ModelResponseCompleted):
-                        outcome = "completed"
-                        if usage is None:
-                            usage = event.response
-                        _response(obs, span, event.response, truncated_fields=truncated_fields)
-                    elif isinstance(event, ModelResponseFailed):
-                        outcome = "failed"
-                        obs.error(span, event.error.message)
-                    elif isinstance(event, ModelResponseCancelled):
-                        outcome = "cancelled"
-                yield event
-        except asyncio.CancelledError:
-            if outcome is None:
-                outcome = "cancelled"
-            raise
-        except Exception as error:
-            if outcome is None:
-                outcome = "failed"
-                obs.error(span, error)
-            if (reported_usage := _error_usage(error)) is not None:
-                usage = reported_usage
-            raise
-        finally:
+                events = self.streaming.stream(request)
+            first = True
             try:
-                if events is not None:
-                    close = getattr(events, "aclose", None)
-                    if close is not None:
-                        try:
-                            with obs.use_span(span, context=parent):
-                                await close()
-                        except asyncio.CancelledError:
-                            if outcome is None:
-                                outcome = "cancelled"
-                            raise
-                        except Exception:
-                            logger.warning("关闭 provider stream 失败", exc_info=True)
+                while True:
+                    with obs.use_span(span, context=parent):
+                        event = await anext(events, None)
+                    if event is None:
+                        call.fail("Provider stream ended without a terminal event")
+                        return
+                    if first:
+                        first = False
+                        obs.attributes(span, {"gen_ai.provider.name": event.scope.provider,
+                                              "gen_ai.response.model": event.scope.model,
+                                              "iris.model_stream.id": event.scope.model_stream_id})
+                    if isinstance(event, msg.ModelResponseStarted):
+                        obs.attributes(span, {"gen_ai.response.id": event.response_id})
+                    elif isinstance(event, msg.ModelUsageUpdated):
+                        call.usage = known_usage(event.usage)
+                    elif call.outcome is None:
+                        if isinstance(event, msg.ModelResponseCompleted):
+                            call.complete(event.response)
+                        elif isinstance(event, msg.ModelResponseFailed):
+                            call.fail(event.error.message)
+                        elif isinstance(event, msg.ModelResponseCancelled):
+                            call.outcome = "cancelled"
+                    yield event
             finally:
-                obs.attributes(span, {"iris.model.outcome": outcome or "abandoned"})
-                if usage is not None:
-                    _usage(obs, span, usage)
-                obs.end_span(span)
+                if (close := getattr(events, "aclose", None)) is not None:
+                    try:
+                        with obs.use_span(span, context=parent):
+                            await close()
+                    except Exception:
+                        logger.warning("关闭 provider stream 失败", exc_info=True)

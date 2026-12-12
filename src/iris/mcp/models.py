@@ -1,5 +1,4 @@
 """MCP 配置边界模型和已解析的进程内数据。"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -17,12 +16,9 @@ if TYPE_CHECKING:
     from ..tools.base import ToolDefinition
 
 type MCPTransport = Literal["stdio", "streamable-http", "sse"]
-
-
 @dataclass(frozen=True, slots=True)
 class MCPDiagnostic:
     """配置、连接或目录处理中可定位的诊断，不包含有效凭据。"""
-
     server_id: str
     stage: Literal["config", "connect", "catalog"]
     code: str
@@ -30,10 +26,9 @@ class MCPDiagnostic:
     field: str | None = None
     wire_name: str | None = None
 
-
 class MCPServerConfig(BaseModel):
     """在外部文件边界校验一次的归一 server 声明。"""
-
+    model_config = ConfigDict(extra="forbid", frozen=True)
     server_id: str
     source_dir: Path
     transport: MCPTransport
@@ -54,8 +49,6 @@ class MCPServerConfig(BaseModel):
     enabled_tools: tuple[str, ...] | None = None
     disabled_tools: tuple[str, ...] = ()
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> MCPServerConfig:
         """在声明边界拒绝互斥或不适用的 transport 字段。"""
@@ -72,11 +65,9 @@ class MCPServerConfig(BaseModel):
             raise IrisConfigError("HTTP/SSE 缺少 url", field="url")
         return self
 
-
 @dataclass(frozen=True, slots=True)
 class MCPResolvedServer:
     """准备时求值后的 SDK 输入与有效策略，仅驻留内存。"""
-
     server_id: str
     transport: MCPTransport
     command: str | None
@@ -91,20 +82,14 @@ class MCPResolvedServer:
     tool_timeout_sec: float
     enabled_tools: tuple[str, ...] | None
     disabled_tools: tuple[str, ...]
-
-
 @dataclass(frozen=True, slots=True)
 class MCPConfig:
     """启用且声明有效的 servers，以及被跳过的 optional 诊断。"""
-
     servers: tuple[MCPServerConfig, ...]
     diagnostics: tuple[MCPDiagnostic, ...] = ()
-
-
 @dataclass(frozen=True, slots=True)
 class MCPToolDescriptor:
     """保留原始身份、编译 validator 与唯一有效只读策略。"""
-
     server_id: str
     wire_name: str
     public_name: str
@@ -112,32 +97,18 @@ class MCPToolDescriptor:
     definition: ToolDefinition
     input_validator: Draft202012Validator
     trusted_read_only: bool
-
-
 @dataclass(frozen=True, slots=True)
 class MCPServerSnapshot:
     """成功 server 的有效配置、实际协议与已发布目录，不含活动资源。"""
-
     config: MCPResolvedServer
     protocol_version: str
     tools: tuple[MCPToolDescriptor, ...]
-
-
 @dataclass(frozen=True, slots=True)
 class MCPCatalogSnapshot:
     """一次成功准备的固定目录与诊断；有效配置保留在内存中。"""
-
     servers: tuple[MCPServerSnapshot, ...]
     diagnostics: tuple[MCPDiagnostic, ...]
-
-
 __all__ = [
-    "MCPCatalogSnapshot",
-    "MCPConfig",
-    "MCPDiagnostic",
-    "MCPResolvedServer",
-    "MCPServerConfig",
-    "MCPServerSnapshot",
-    "MCPToolDescriptor",
-    "MCPTransport",
+    "MCPCatalogSnapshot", "MCPConfig", "MCPDiagnostic", "MCPResolvedServer", "MCPServerConfig",
+    "MCPServerSnapshot", "MCPToolDescriptor", "MCPTransport",
 ]

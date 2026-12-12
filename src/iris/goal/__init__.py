@@ -1,8 +1,7 @@
 """跨 Run 目标的领域模型、状态服务与原子存储契约。"""
-
-from .config import GoalConfig
 from .models import (
     GoalChanged,
+    GoalConfig,
     GoalControlDisposition,
     GoalControlResult,
     GoalDecision,
@@ -21,21 +20,8 @@ from .session import GoalSession
 from .store import GoalStore
 
 __all__ = [
-    "GoalChanged",
-    "GoalControlDisposition",
-    "GoalControlResult",
-    "GoalSession",
-    "GoalService",
-    "GoalConfig",
-    "GoalStatus",
-    "GoalDecision",
-    "GoalRef",
-    "GoalReason",
-    "GoalReport",
-    "GoalRunBinding",
-    "GoalSettlement",
-    "GoalSnapshot",
-    "GoalProcessState",
-    "GoalView",
+    "GoalChanged", "GoalControlDisposition", "GoalControlResult", "GoalSession", "GoalService",
+    "GoalConfig", "GoalStatus", "GoalDecision", "GoalRef", "GoalReason", "GoalReport",
+    "GoalRunBinding", "GoalSettlement", "GoalSnapshot", "GoalProcessState", "GoalView",
     "GoalStore",
 ]

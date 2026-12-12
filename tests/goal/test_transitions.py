@@ -15,8 +15,6 @@ from iris.goal.store import (
     EditGoal,
     PauseGoal,
     ResumeGoal,
-)
-from iris.goal.transitions import (
     admit_goal_snapshot,
     apply_goal_update,
     create_goal_snapshot,
