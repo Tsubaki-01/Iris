@@ -1,9 +1,7 @@
 """动态采集在模型步骤预留之后，和运行控制及恢复共用既有边界。"""
 
 import asyncio
-from collections.abc import Awaitable
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fakes import FakeRuntimeCommitPort, MutableCancellationSignal, build_runtime, start_activation
@@ -162,13 +160,13 @@ async def test_collect_consumes_deadline_before_provider(
             return await super().collect(scope)
 
     timeouts: list[float | None] = []
-    original_wait = asyncio.wait_for
+    original_timeout = asyncio.timeout
 
-    async def record_wait(operation: Awaitable[Any], timeout: float | None) -> Any:
-        timeouts.append(timeout)
-        return await original_wait(operation, timeout=timeout)
+    def record_timeout(delay: float | None) -> asyncio.Timeout:
+        timeouts.append(delay)
+        return original_timeout(delay)
 
-    monkeypatch.setattr(asyncio, "wait_for", record_wait)
+    monkeypatch.setattr(asyncio, "timeout", record_timeout)
     runtime = _runtime(tmp_path, Delayed(), provider)
     result = await runtime.execute(
         activation, commits=port, cancellation=MutableCancellationSignal()
@@ -178,7 +176,7 @@ async def test_collect_consumes_deadline_before_provider(
         if expired
         else RuntimeActivationOutcome.COMPLETED
     )
-    assert timeouts == ([] if expired else [7])
+    assert timeouts == ([100] if expired else [100, 7])
     assert len(provider.requests) == (0 if expired else 1)
 
 

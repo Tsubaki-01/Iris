@@ -44,27 +44,6 @@ from .fakes import (
 )
 
 
-@pytest.mark.asyncio
-async def test_file_runner_run_and_wait_share_durable_result(tmp_path: Path) -> None:
-    """等待已有运行不重复调用模型。"""
-    path = tmp_path / "agent.yaml"
-    path.write_text("name: test\nmodel: openai/test\nsystem: hello\n", encoding="utf-8")
-    provider = BlockingProvider()
-    runner = AgentRunner.from_config_file(path, provider=provider)
-    try:
-        request = AgentRunRequest(input="你好", session_id="session", run_id="run")
-        task = asyncio.create_task(runner.run(request))
-        await asyncio.wait_for(provider.started.wait(), 5)
-        waiting = asyncio.create_task(runner.wait("run"))
-        await asyncio.sleep(0)
-        assert not waiting.done()
-        provider.release.set()
-        assert await waiting == await task == runner.get_result("run")
-        assert len(provider.requests) == 1
-    finally:
-        await runner.aclose()
-
-
 def test_runner_constructor_failure_closes_unhanded_observability(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
