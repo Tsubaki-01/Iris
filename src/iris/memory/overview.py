@@ -12,6 +12,7 @@ from ..exceptions import IrisMemoryError
 from ..message import LLMRequest, LLMResponse, Msg
 from ..prompts import PromptSnapshot
 from ..utils.generation_worker import check_generation_cancelled
+from ..utils.structured_output import structured_output
 from ._prompts import memory_output_contract, structured_memory_prompt
 from .models import MemoryNamespaceSnapshot, MemoryOverviewConfig, MemoryOverviewContent
 
@@ -76,6 +77,7 @@ def build_overview_request(
             Msg.user(source),
         ],
         max_tokens=config.max_tokens,
+        response_format=structured_output(MemoryOverviewContent),
     )
 
 

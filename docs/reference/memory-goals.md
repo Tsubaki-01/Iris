@@ -27,9 +27,15 @@
 
 `memory.generation.enabled` 不取代 `memory.enabled`。所有生成预算都是对应独立请求的额度，概览占用比例则用于主模型请求的窗口采用。新会话首次输入、成功压缩采用概览；普通后续 Run 和恢复重用持久窗口。完整概览超额时尝试完整知识范围，知识范围仍超额抛出 `IrisContextError`。
 
+flush、dream 和 overview 请求使用严格 JSON Schema，所选模型须支持结构化输出；领域解析继续检查证据引用和整批观察去向。默认提炼保留原文语言、专有名词、时间、数量、状态变化及发言归属。概览用于导航，不限制 Search/Fetch 的主题范围；缺失概览时仍可检索。
+
+检索指引优先使用原文实体名或主题关键词；最近、更新及数量问题需要补查并比较正文中的历史日期。Item 的 `created_at`/`updated_at` 表示记忆写入时间，不表示原事件发生时间。
+
 flush 遇到模型输出长度上限时，最多用前半批记录重试一次；仅有一条记录时改用前半段字符。成功只提交该前缀，余料留给后续轮次；再次截断、其他模型错误或取消均不消费本批。已小到一个字符时不再重试。结果的 `usage` 汇总实际两次调用成本，`counts.model_attempts` 记录调用次数；无法获得的 provider 用量不估算。flush/dream 的工具材料投影省略 `metadata.artifact.preview`，存储中的原始记录、正文及 artifact 定位保持完整。
 
 ### Evolution 与共享维护
+
+项目经验正文生成使用严格 JSON Schema，所选模型须支持结构化输出。有限修订仍按实际开放的目标检查并发布；`config/system` 使用 `action=config` 和 `assignments.system`，命名 prompt 使用 `action=prompt` 和 `target/body`。
 
 | 字段 | 类型与默认值 | 规则 |
 | --- | --- | --- |

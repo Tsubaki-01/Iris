@@ -366,11 +366,10 @@ of `0.02`. If full content does not fit, runtime tries the complete knowledge sc
 exceeds its budget, it reports a capacity error instead of cutting topics. Selection estimates actual
 request tokens and retains the complete system character limit.
 
-Model instructions treat topics absent from the adopted overview as unavailable and do not search
-for them. Without an overview, normal chat continues without long-term-memory reads for this window.
-An overview covering new topics must be published, then adopted in a new session or
-after successful compaction. Already covered topics may still query current database records. This
-is a model instruction, not a database topic filter. Search does not require a subsequent Fetch.
+The overview is a navigation aid, not an exhaustive database catalog. Questions about past facts,
+agreements, or experiences may search current records even when the overview is absent or omits
+the topic. A new overview is adopted in a new session or after successful compaction; Search/Fetch
+independently read current records. Search does not require a subsequent Fetch.
 Updates and forgetting never rewrite previously saved conversation history.
 
 The switch is fixed at Agent construction; same-session hot switching is not supported. Rebuild the

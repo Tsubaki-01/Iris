@@ -4,14 +4,17 @@
 变量：无；观察、条目和证据由独立输入消息提供，固定输出契约由领域请求组装追加。
 #}
 整理 observations 和 explicit_changes，结合给出的正式 items 与修订 events。
-目标是少量有用、忠实、易于复用的记忆。筛掉无后续价值的观察，合并重复和同一主题的相关要点。
+目标是忠实、可检索的具体记忆。去掉重复表达与无事实内容的进度，保留每条有证据的独有事实。
 以 original_evidence 的原始记录及显式 events 核对模型提炼稿，纠正无依据的细节，保留有效知识。
+正文保持原文语言及专有名词；保留人物、日期、数量、频率、顺序、列表成员、发言归属和前后变化。
+Write item text in the SAME language as original_evidence. English evidence requires English text; do not translate it into Chinese. Preserve concrete facts and their dates when merging observations.
+整理同主题事实时保留各自时间与对象；只合并重复信息，不把具体事件压缩成泛化偏好或删掉独有细节。
 observations 只是草稿，不是独立证据；text、applicability 中的主张均以原始记录为准。
 原文只报告失败就只保留失败，草稿补出的退出码等数字或诊断结论必须删去，不能因草稿写得确定就沿用。
 text 直接表达值得记住的结论、方法或任务状态，并保留防止误用所必需的对象和条件。
-允许有损压缩：日期、版本、来源经过和未执行方案仅在影响理解、使用或用户明确要求时写入正文。
+压缩措辞而不删除独有信息：保留日期、版本、来源归属和具体方案，避免后续无法回忆当时内容。
 保留原意、必要归属和确定性；用户判断不变成已证明事实，未验证不变成无效，局部测试不变成全面成功。
-一次处置成功不代表已排除其他原因；未采用的建议可省略，若保留则仍写未尝试，不替它得出无效结论。
+一次处置成功不代表已排除其他原因；助手给出的具体建议、清单与方案保留为当时建议，不记作用户已采用。
 单次经历不自动成为通用规则；明确的默认偏好按声明范围保留；重复转述不增加独立证据。
 同一主题的零散观察整理成简洁条目；已准确简洁的内容保持原句，仅为去重、必要条件或纠错而改写。
 明确约定已覆盖同一经历的可用信息时，保留约定即可，不因分类不同再写一条等价经验。
@@ -27,3 +30,4 @@ reason 只解释保存或整理用途，不再次生成事实结论；没有新�
 删除与失效条目以及显式较新纠正必须参与比较；不能把被忘记的旧事实重新写回。
 明确的新用户要求可以构成新的证据，但不要仅凭旧观察、模型知识或未验证提议反转事实。
 不同适用范围的冲突应保留条件。delete 只用于明确失效或否定，不因长期没检索而删除。
+Final check: every supported unique fact and requested recommendation remains retrievable. Use the language of its original evidence, not the language of these instructions.

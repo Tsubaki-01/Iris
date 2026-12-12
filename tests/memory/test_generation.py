@@ -314,7 +314,18 @@ async def test_flush_evidence_then_dream_publishes_formal_item(tmp_path: Path) -
     assert item.evidence == observation.evidence
     assert memory.generation_state("project").pending_observations == 0
     assert all(not request.tools for request in provider.requests)
-    assert all(request.response_format == "json_object" for request in provider.requests)
+    assert all(request.response_format["strict"] for request in provider.requests)
+    dream_schema = provider.requests[-1].response_format["schema"]
+    assert dream_schema["properties"]["resolutions"]["minItems"] == 1
+    assert dream_schema["properties"]["resolutions"]["maxItems"] == 1
+    assert dream_schema["$defs"]["_Resolution"]["properties"]["observation_id"]["enum"] == [
+        observation.id
+    ]
+    operation_fields = dream_schema["$defs"]["_ProposedOperation"]["properties"]
+    assert operation_fields["target_id"] == {"type": "null"}
+    assert operation_fields["merge_ids"]["maxItems"] == 0
+    assert operation_fields["new_key"]["anyOf"][0]["enum"] == ["new-0"]
+    assert operation_fields["evidence"]["items"]["enum"] == ["e0"]
     assert all(request.temperature == 0 for request in provider.requests)
     assert (await memory.dream("project")).status == "empty"
     assert len(provider.requests) == 2

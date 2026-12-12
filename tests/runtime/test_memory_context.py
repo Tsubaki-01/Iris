@@ -203,7 +203,7 @@ async def test_all_namespaces_instructions_and_warnings_share_the_actual_request
 @pytest.mark.parametrize(
     "tool_names", [[], ["memory_search"], ["memory_fetch"], ["memory_search", "memory_fetch"]]
 )
-async def test_instructions_follow_actual_tools_and_limit_queries_to_covered_topics(
+async def test_instructions_follow_actual_tools_without_limiting_queries_to_overview(
     tmp_path: Path, tool_names: list[str]
 ) -> None:
     service = DocumentsService(tmp_path / "memory.db", (_document("project"),))
@@ -215,9 +215,9 @@ async def test_instructions_follow_actual_tools_and_limit_queries_to_covered_top
     )
     for window in candidates:
         text = window.memory_overview
-        assert "没有提及的主题默认没有" in text
-        assert "不搜索这些主题" in text
-        assert "已覆盖" in text
+        assert "概览用于导航，不是数据库的完整目录" in text
+        assert "没有提及的主题默认没有" not in text
+        assert "不搜索这些主题" not in text
         assert ("memory_search" in text) is ("memory_search" in tool_names)
         assert ("memory_fetch" in text) is ("memory_fetch" in tool_names)
         assert "read_file" not in text and "grep_search" not in text
@@ -229,7 +229,7 @@ async def test_instructions_follow_actual_tools_and_limit_queries_to_covered_top
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_mirror", [False, True])
-async def test_missing_overview_keeps_chat_available_without_long_term_queries(
+async def test_missing_overview_keeps_memory_queries_available(
     tmp_path: Path, with_mirror: bool
 ) -> None:
     """缺产物只读取确定性说明；不扫描条目或生成知识范围。"""
@@ -250,12 +250,10 @@ async def test_missing_overview_keeps_chat_available_without_long_term_queries(
         assert full.sources[0].source_revision is None
     else:
         assert full.sources == ()
-        assert full.memory_overview.endswith(
-            "## project\n\n未配置概览发布物，本窗口不使用长期记忆。"
-        )
+        assert full.memory_overview.endswith("## project\n\n未配置概览发布物，可按问题检索数据库。")
     assert "## project" in full.memory_overview
-    assert "没有概览则本窗口暂不使用长期记忆" in full.memory_overview
-    assert "不查询长期记忆" in full.memory_overview
+    assert "概览缺失或未提及时，仍可根据问题检索" in full.memory_overview
+    assert "不查询长期记忆" not in full.memory_overview
     assert not (tmp_path / "mirror").exists()
 
 
@@ -301,11 +299,9 @@ async def test_window_template_preserves_exact_plain_text_and_document_whitespac
         tool_names=[],
     )
     instructions = (
-        "以当前概览为长期记忆范围；没有提及的主题默认没有，不搜索这些主题。"
-        "仅对概览已覆盖且问题需要的主题按需读取，无关问题无需读取。"
-        "没有概览则本窗口暂不使用长期记忆，正常聊天但不查询长期记忆。"
-        "概览或文件未同步的提示不扩展主题范围，也不阻断已覆盖主题的数据库查询；"
-        "概览可能旧于数据库当前记录，不能视为已核实的当前值。"
+        "概览用于导航，不是数据库的完整目录。问题涉及过去的事实、约定或经历时，"
+        "概览缺失或未提及时，仍可根据问题检索；无关问题无需读取。"
+        "概览可能旧于数据库当前记录，事实更新以检索到的原文及日期为准。"
         " 当前没有专用数据库读取工具。"
     )
     heading = f"## project\n\n{document.warning}\n\n"

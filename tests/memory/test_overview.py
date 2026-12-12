@@ -106,6 +106,7 @@ async def test_generation_uses_complete_active_namespace_and_two_part_overview(
     )
     assert request.tools == [] and request.max_tokens == expected
     assert request.model == "fake-model"
+    assert request.response_format["strict"] is True
     assert result.item_count == 105 and result.source_revision == 105
     assert result.published and result.usage["total_tokens"] == 24
     saved = next(

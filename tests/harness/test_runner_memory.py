@@ -57,7 +57,7 @@ def overview(text: str, *, revision: int | None = 1) -> MemoryOverviewDocument:
     content = (
         text + "\n\n知识范围：资料对比与回答偏好。"
         if revision is not None
-        else "当前没有已发布概览，本窗口暂不使用长期记忆。"
+        else "当前没有已发布概览，可按问题检索数据库。"
     )
     return MemoryOverviewDocument(
         namespace="project",
@@ -224,10 +224,10 @@ async def test_disabled_memory_omits_saved_overview_but_keeps_static_memory_and_
 
 
 @pytest.mark.asyncio
-async def test_missing_overview_disables_long_term_queries_for_the_window(
+async def test_missing_overview_preserves_queries_without_reloading_the_window(
     tmp_path: Path, lifecycle_store: LifecycleStore
 ) -> None:
-    """未生成概览正常聊天，但已初始化窗口不查询长期记忆或反复加载。"""
+    """缺失概览不禁止查询，已初始化窗口不反复加载。"""
     service = OverviewService(tmp_path / "memory.db")
     service.documents = (overview("", revision=None),)
     provider = StaticProvider(text_response(), text_response())
@@ -240,8 +240,8 @@ async def test_missing_overview_disables_long_term_queries_for_the_window(
     assert result.run.stop_reason is RunStopReason.COMPLETED, result.error
     window = lifecycle_store.load_session("default").context_window
     assert window.mode == "navigation"
-    assert "没有概览则本窗口暂不使用长期记忆" in window.memory_overview
-    assert "不查询长期记忆" in window.memory_overview
+    assert "概览缺失或未提及时，仍可根据问题检索" in window.memory_overview
+    assert "不查询长期记忆" not in window.memory_overview
     assert "当前没有专用数据库读取工具" in window.memory_overview
     assert "read_file" not in window.memory_overview
     assert window.sources[0].source_revision is None

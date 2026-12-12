@@ -13,9 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..exceptions import IrisMemoryError, IrisProviderError
 from ..message import LLMRequest, LLMResponse, Msg
+from ..message.llm import JsonSchemaFormat
 from ..prompts import PromptSnapshot
 from ..providers.protocols import CompletionProvider
 from ..utils.generation_worker import check_generation_cancelled
+from ..utils.structured_output import structured_output
 from ._learning import has_learning_text
 from ._prompts import memory_output_contract, structured_memory_prompt
 from .generation_models import (
@@ -121,6 +123,7 @@ def _request(
     source: dict[str, object],
     max_tokens: int,
     *,
+    response_format: JsonSchemaFormat,
     reasoning_effort: str | None = None,
 ) -> LLMRequest:
     """构造一次独立预算的无工具请求。"""
@@ -129,7 +132,7 @@ def _request(
         messages=[Msg.system(prompt), Msg.user(json.dumps(source, ensure_ascii=False))],
         max_tokens=max_tokens,
         temperature=0,
-        response_format="json_object",
+        response_format=response_format,
         provider_options={} if reasoning_effort is None else {"reasoning_effort": reasoning_effort},
     )
 
@@ -300,6 +303,7 @@ def _select_flush(
             prompt,
             _flush_input(namespace, pieces, progresses),
             config.flush_output_budget_tokens,
+            response_format=structured_output(_FlushResponse),
             reasoning_effort=config.flush_reasoning_effort,
         )
 
@@ -463,6 +467,7 @@ async def flush(
                         prompt,
                         _flush_input(namespace, list(pieces), progresses),
                         service.generation_config.flush_output_budget_tokens,
+                        response_format=structured_output(_FlushResponse),
                         reasoning_effort=service.generation_config.flush_reasoning_effort,
                     )
 
@@ -671,11 +676,41 @@ def _prepare_dream_request(
                 "metadata": _record_metadata(record),
             }
     source["original_evidence"] = excerpts
+    response_format = structured_output(_DreamResponse)
+    schema = response_format["schema"]
+    observation_ids = [observation.id for observation in snapshot.observations]
+    schema["properties"]["resolutions"].update(
+        minItems=len(observation_ids), maxItems=len(observation_ids)
+    )
+    if observation_ids:
+        schema["$defs"]["_Resolution"]["properties"]["observation_id"]["enum"] = observation_ids
+    item_ids = [item.id for item in snapshot.items]
+    new_keys = [
+        f"new-{index}" for index in range(len(snapshot.observations) + len(snapshot.changes))
+    ]
+    operation_fields = schema["$defs"]["_ProposedOperation"]["properties"]
+    resolution_fields = schema["$defs"]["_Resolution"]["properties"]
+    for properties, field, choices in (
+        (operation_fields, "target_id", item_ids),
+        (operation_fields, "new_key", new_keys),
+        (resolution_fields, "target_id", item_ids + new_keys),
+    ):
+        properties[field] = (
+            {"anyOf": [{"type": "string", "enum": choices}, {"type": "null"}]}
+            if choices
+            else {"type": "null"}
+        )
+    for field, choices in (("merge_ids", item_ids), ("evidence", list(refs))):
+        if choices:
+            operation_fields[field]["items"]["enum"] = choices
+        else:
+            operation_fields[field]["maxItems"] = 0
     request = _request(
         model,
         prompt,
         source,
         service.generation_config.dream_output_budget_tokens,
+        response_format=response_format,
     )
     return request, refs, provider.estimate_input_tokens(request)
 
