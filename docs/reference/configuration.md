@@ -91,12 +91,7 @@ Iris 分为两层配置：**Agent YAML** 声明单个 Agent 的模型、上下�
 | `providers` | `{}` | `IRIS_PROVIDERS__<NAME>__BASE_URL` 等，注册自定义逻辑 provider（`litellm_provider`、`base_url`、`headers`） |
 | `observability` | 默认导出配置 | `IRIS_OBSERVABILITY__TRACES_ENDPOINT`、`IRIS_OBSERVABILITY__SERVICE_NAME` 等 |
 
-## 6. 冻结配置查询与来源采用事实
-
-- `runner.describe_configuration() -> EffectiveConfiguration` 同步返回该实例构造期冻结的配置、workspace、`configuration_snapshot_id`、冻结的 `source_documents`（MCP 凭据已脱敏）、实际 `storage` 身份、工具目录与 Skill 目录，不重读磁盘。
-- 每次 Activation 发布 `ConfigurationApplied` 事实（网络流事件 `configuration.applied` 仅投影 ID）；压缩、Memory、Evolution 与 `load_skill` 在实际消费来源时发布 `SourceAdopted` 事实。
-
-## 7. 模板 Scaffold 与可选安装项
+## 6. 模板 Scaffold 与可选安装项
 
 - **模板生成**：`iris.templates.scaffold_template(template_name, target_dir, *, overwrite=False) -> list[Path]`（内置模板：`file-agent`）。
 - **依赖安装**：

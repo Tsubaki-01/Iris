@@ -1,6 +1,6 @@
 # Context、压缩与项目模板参考
 
-本页维护 `context.yaml` 格式、每步动态快照、上下文策略与回读工具、会话工作记忆、压缩预算、命名 `.j2` 模板以及 `ContextPreparation` 诊断事实的精确定义。使用说明见[上下文管理指南](../guides/context-management.md)，机制原理见[上下文工程机制](../architecture/context-engineering.md)。
+本页维护 `context.yaml` 格式、每步动态快照、上下文策略与回读工具、会话工作记忆、压缩预算以及命名 `.j2` 模板的精确定义。使用说明见[上下文管理指南](../guides/context-management.md)，机制原理见[上下文工程机制](../architecture/context-engineering.md)。
 
 ## 1. `context.yaml` 格式与静态构建
 
@@ -74,9 +74,5 @@ ContextSnapshot(contributions=())
 | Goal / Todo | `goal_context`、`goal_continuation`、`todo_context`、`todo_reminder` |
 | Skill / 工具发现 | `skill_catalog_usage`、`tool_discovery_instruction` |
 | 项目经验 | `project_skill_update`、`evolution_review` |
-
-## 7. 上下文准备诊断事实（`ContextPreparation`）
-
-Runtime 在每个获准 `before_model` 步骤向 `live_publisher` 发布完整 `ContextPreparation`（含 `preparation_id`、`configuration_snapshot_id`、各真实减载阶段 `stages` / `decisions`、`final_input_tokens` 与 `phase: ready | failed | cancelled`），网络流投影为摘要事件 `context.preparation`。该事实不进入 checkpoint，也不额外触发 token 估算；`before/after_input_tokens` 为完整请求估算，不可拆分相加为分块饼图。
 
 源码入口：[context/models.py](../../src/iris/context/models.py)、[context/source.py](../../src/iris/context/source.py)、[runtime/_context_projection.py](../../src/iris/runtime/_context_projection.py)、[prompts/source.py](../../src/iris/prompts/source.py)。

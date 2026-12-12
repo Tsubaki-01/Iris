@@ -76,7 +76,7 @@ before_current_input:
 | 环境恢复点（Docker + SQLite） | `environment_recovery.enabled: true` | [会话、HITL 与恢复](sessions-and-hitl.md) |
 | 语音输入 / OTel 观测 | `speech` / `observability` | [媒体、流式与观测](media-streaming-observability.md) |
 
-配置在构造 Runner 时冻结采用；修改配置后应关闭旧实例并重建 Runner。宿主可调用 `runner.describe_configuration()` 查看当前实例实际采用的冻结配置快照。
+配置在构造 Runner 时固定采用；修改配置后应关闭旧实例并重建 Runner。
 
 ## 4. 使用内置模板快速起步
 

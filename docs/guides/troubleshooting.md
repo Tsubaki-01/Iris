@@ -18,7 +18,6 @@
 | --- | --- | --- |
 | `start()` 报会话冲突（`IrisRunConflictError`） | 该 `session_id` 已有非终态 Run（`active` 或 `waiting`） | 用 `runner.get_session_lane(session_id)` 检查占用者：`waiting` 走 `resume()`，遗留 `active` 走 `recover()`，或先 `cancel()` |
 | `resume()` 报类型或身份不匹配 | Interaction ID 过期、属于另一 Run，或 response `kind` 不符 | 从最新的 `RunResult.pending_interaction` 获取当前 `interaction_id`，权限请求传 `PermissionInteractionResponse`，提问传 `QuestionInteractionResponse` |
-| Web UI 点击恢复按钮失败 | Durable `WAITING` 已提交，但旧 task 仍在收尾 | 以 `manager.snapshot().allowed_commands` 是否包含 `resume` 为准，避免仅凭持久化状态开放按钮 |
 | 恢复后返回 `stop_reason="outcome_unknown"` | 崩溃或中断发生时存在已 `claimed` 但未 `committed` 的工具调用 | Iris 采用 fail-closed 策略，不自动重放结果未知的副作用；结合 `runner.list_tool_calls(run_id)` 与实际外部状态确认后再发起新 Run |
 | `cancel()` 抛出 `IrisRunObservationTimeoutError` | 在 `settlement_timeout` 内未观察到终态 | 取消请求已持久化，但工具清理/排空尚未完成；继续轮询 `get_result(run_id)`，不要误判为“取消失败”或“已完成” |
 | 退出时 `runner.aclose()` 报 `IrisRunStateError` | 仍有活跃 Activation 未结束 | 使用 `SessionManager` 时先 `await manager.close(cancel_run=True)`；直接使用 Runner 时先等待原 `start/resume/recover` 任务退出 |
