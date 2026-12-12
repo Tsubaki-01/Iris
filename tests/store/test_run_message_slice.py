@@ -35,7 +35,7 @@ def test_source_identity_is_stable_within_store_lifetime(store: LifecycleStore) 
     assert str(UUID(identity)) == identity
     _input_command(store)
     assert store.source_id == identity
-    if isinstance(store, SQLiteStore):
+    if type(store) is SQLiteStore:
         assert SQLiteStore(store.path).source_id == identity
     else:
         assert InMemoryLifecycleStore().source_id != identity
@@ -208,11 +208,9 @@ def test_sqlite_slice_metadata_and_messages_share_read_snapshot(
     original = store._select_run
     advanced = False
 
-    def read_run(
-        connection: sqlite3.Connection, run_id: str, *, operation: str
-    ) -> RunRecord | None:
+    def read_run(connection: sqlite3.Connection, run_id: str) -> RunRecord | None:
         nonlocal advanced
-        run = original(connection, run_id, operation=operation)
+        run = original(connection, run_id)
         if not advanced:
             advanced = True
             writer.commit_run_input(command)

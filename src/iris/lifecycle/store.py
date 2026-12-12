@@ -143,13 +143,25 @@ class ResumeWaitingRun:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class CommitRunInput:
-    """原子归档 run 输入组、首建窗口并进入首个模型请求，不消耗模型步。"""
+class _ActiveCommand:
+    """活动运行的版本和激活身份。"""
 
     run_id: str
     expected_run_revision: int
     activation_id: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _HistoryCommand(_ActiveCommand):
+    """同时依赖会话版本的活动运行命令。"""
+
     expected_session_revision: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CommitRunInput(_HistoryCommand):
+    """原子归档 run 输入组、首建窗口并进入首个模型请求，不消耗模型步。"""
+
     message_delta: list[Msg]
     initial_context_window: SessionContextWindow | None = None
     checkpoint: RunCheckpoint
@@ -157,47 +169,33 @@ class CommitRunInput:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ReserveModelStep:
+class ReserveModelStep(_ActiveCommand):
     """在 provider effect 前 durable 预留一个模型步。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
     now: datetime
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class RecordCompactionUsage:
+class RecordCompactionUsage(_ActiveCommand):
     """保存一份已返回的摘要响应用量，不推进主步骤或历史。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
     usage: TokenUsage
     now: datetime
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class CommitContextProjection:
+class CommitContextProjection(_HistoryCommand):
     """在模型请求前原子追加正文投影，保持 cursor 与模型 reservation。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
-    expected_session_revision: int
     additions: tuple[SessionToolResultProjection, ...]
     checkpoint: RunCheckpoint
     now: datetime
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class CommitCompaction:
+class CommitCompaction(_HistoryCommand):
     """原子替换摘要投影与上下文窗口并保存同一执行位置的 checkpoint。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
-    expected_session_revision: int
     compaction: SessionCompaction
     context_window: SessionContextWindow
     checkpoint: RunCheckpoint
@@ -207,13 +205,9 @@ class CommitCompaction:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class CommitModelStep:
+class CommitModelStep(_HistoryCommand):
     """原子提交模型响应、history、tool intents 与 checkpoint。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
-    expected_session_revision: int
     message_delta: list[Msg] = field(default_factory=list)
     usage: RunUsage
     prepared_tool_calls: list[RunToolCallRecord] = field(default_factory=list)
@@ -223,12 +217,9 @@ class CommitModelStep:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ClaimToolCall:
+class ClaimToolCall(_ActiveCommand):
     """在工具副作用前 durable claim 一次 prepared 调用。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
     tool_call_id: str
     fingerprint: str
     expected_tool_version: int
@@ -236,13 +227,9 @@ class ClaimToolCall:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class CommitToolResult:
+class CommitToolResult(_HistoryCommand):
     """原子提交一次精确工具结果、history 与 checkpoint。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
-    expected_session_revision: int
     tool_call_id: str
     expected_tool_version: int
     result: ToolResult
@@ -252,13 +239,9 @@ class CommitToolResult:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class SuspendRun:
+class SuspendRun(_HistoryCommand):
     """原子提交当前模型步并将 active run 转为 waiting。"""
 
-    run_id: str
-    expected_run_revision: int
-    activation_id: str
-    expected_session_revision: int
     message_delta: list[Msg] = field(default_factory=list)
     prepared_tool_calls: list[RunToolCallRecord] = field(default_factory=list)
     checkpoint: RunCheckpoint
@@ -441,11 +424,7 @@ class LifecycleStore(Protocol):
     ) -> RunMessageSlice: ...
 
     def list_fork_points(
-        self,
-        session_id: str,
-        *,
-        after: ForkPointCursor | None = None,
-        limit: int = 50,
+        self, session_id: str, *, after: ForkPointCursor | None = None, limit: int = 50,
     ) -> ForkPointPage:
         """按创建时间与 run ID 升序分页返回 terminal 顶层 run。"""
         ...
@@ -464,11 +443,7 @@ class LifecycleStore(Protocol):
 
     def load_checkpoint(self, run_id: str) -> RunCheckpoint | None: ...
 
-    def load_tool_call(
-        self,
-        run_id: str,
-        tool_call_id: str,
-    ) -> RunToolCallRecord | None: ...
+    def load_tool_call(self, run_id: str, tool_call_id: str) -> RunToolCallRecord | None: ...
 
     def list_tool_calls(
         self, run_id: str, *, step_index: int | None = None
@@ -479,31 +454,12 @@ class LifecycleStore(Protocol):
     def load_result(self, run_id: str) -> RunResult | None: ...
 
     def list_events(
-        self,
-        run_id: str,
-        after_sequence: int = 0,
-        *,
-        limit: int | None = None,
+        self, run_id: str, after_sequence: int = 0, *, limit: int | None = None,
     ) -> list[RunEvent]: ...
 
 
-__all__ = [
-    "ResumeWaitingRun",
-    "ClaimToolCall",
-    "CommitModelStep",
-    "CommitRunInput",
-    "CommitCompaction",
-    "CommitContextProjection",
-    "RecordCompactionUsage",
-    "CommitToolResult",
-    "CreateRun",
-    "FinishRun",
-    "LifecycleStore",
-    "ModelStepReservationResult",
-    "RecoverActiveRun",
-    "RequestCancellation",
-    "ReserveModelStep",
-    "ResolveInteraction",
-    "RunCommit",
-    "SuspendRun",
-]
+__all__ = ["ResumeWaitingRun", "ClaimToolCall", "CommitModelStep", "CommitRunInput",
+           "CommitCompaction", "CommitContextProjection", "RecordCompactionUsage",
+           "CommitToolResult", "CreateRun", "FinishRun", "LifecycleStore",
+           "ModelStepReservationResult", "RecoverActiveRun", "RequestCancellation",
+           "ReserveModelStep", "ResolveInteraction", "RunCommit", "SuspendRun"]

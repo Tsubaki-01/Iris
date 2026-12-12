@@ -68,7 +68,11 @@ async def test_goal_run_commits_source_and_report_without_automatic_next_run(
     messages = store.load_session("s").messages
     assert messages[0].sender == "context"
     assert messages[0].metadata["context_kind"] == "goal_continuation"
-    assert store._sessions["s"].read_state.last_ordinary_user_index is None
+    with store._connect() as db:
+        row = db.execute(
+            "SELECT last_ordinary_user_index FROM sessions WHERE session_id = 's'"
+        ).fetchone()
+    assert row is not None and row[0] is None
     assert any("给出结果" in message.text for message in provider.requests[0].messages)
     settled = service.settle_run("goal-run", now=runner._now())
     assert settled.goal.status == "completed"

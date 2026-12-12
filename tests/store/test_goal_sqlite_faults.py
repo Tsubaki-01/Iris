@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from iris.exceptions import IrisGoalPersistenceError
-from iris.goal.models import GoalRef
+from iris.goal.models import GoalRef, GoalSnapshot
 from iris.goal.store import AdmitGoalRun, CreateGoal
 from iris.lifecycle import AgentRunOptions
-from iris.store import SQLiteStore
+from iris.store import InMemoryLifecycleStore, SQLiteStore
 from iris.store import sqlite as sqlite_module
 
 from ..goal.test_report_settlement import _admit, _finish, _report, _step
@@ -106,17 +107,13 @@ def test_goal_serialization_failure_does_not_create_run(
     goal = store.create_goal(_goal_command())
     before = _counts(store.path)
     dump = sqlite_module._dump_json
-    options_encoded = 0
 
-    def fail_options(value: object) -> str:
-        nonlocal options_encoded
-        if isinstance(value, AgentRunOptions):
-            options_encoded += 1
-            if options_encoded == 2:
-                raise ValueError("injected goal options encoding failure")
+    def fail_goal(value: object) -> str:
+        if isinstance(value, GoalSnapshot):
+            raise ValueError("injected goal encoding failure")
         return dump(value)
 
-    monkeypatch.setattr(sqlite_module, "_dump_json", fail_options)
+    monkeypatch.setattr(sqlite_module, "_dump_json", fail_goal)
     with pytest.raises(IrisGoalPersistenceError):
         store.admit_goal_run(
             AdmitGoalRun(
@@ -124,7 +121,6 @@ def test_goal_serialization_failure_does_not_create_run(
                 create_run=_create_command(),
             )
         )
-    assert options_encoded == 2
     assert _counts(store.path) == before
     assert store.get_goal(goal.goal_id) == goal
 
@@ -132,20 +128,26 @@ def test_goal_serialization_failure_does_not_create_run(
 @pytest.mark.parametrize(
     ("column", "value"),
     [
-        ("reason_json", "not-json"),
-        ("run_options_json", '{"unexpected":true}'),
+        ("reason", "not-json"),
+        ("payload_json", "not-json"),
+        ("run_options", {"unexpected": True}),
         ("created_at", "not-a-date"),
         ("objective", "   "),
     ],
 )
 def test_invalid_goal_row_is_goal_persistence_error(
-    tmp_path: Path, column: str, value: str
+    tmp_path: Path, column: str, value: object
 ) -> None:
     """持久化内容在读取边界验证，错误统一归属 Goal persistence。"""
     store = SQLiteStore(tmp_path / "corrupt-goal.db")
     goal = store.create_goal(_goal_command())
     with sqlite3.connect(store.path) as connection:
-        connection.execute(f"UPDATE goals SET {column} = ?", (value,))
+        payload = (
+            value
+            if column == "payload_json"
+            else json.dumps({**goal.model_dump(mode="json"), column: value})
+        )
+        connection.execute("UPDATE goals SET payload_json = ?", (payload,))
     reopened = SQLiteStore(store.path)
     with pytest.raises(IrisGoalPersistenceError) as captured:
         reopened.get_goal(goal.goal_id)
@@ -160,7 +162,8 @@ def test_invalid_goal_binding_is_goal_persistence_error(tmp_path: Path) -> None:
     store.admit_goal_run(AdmitGoalRun(expected=goal.ref, create_run=_create_command()))
     with sqlite3.connect(store.path) as connection:
         connection.execute(
-            "UPDATE goal_runs SET applied_report_call_id = 'report' WHERE run_id = 'run-1'"
+            "UPDATE goal_runs SET payload_json = "
+            "json_set(payload_json, '$.applied_report_call_id', 'report')"
         )
     with pytest.raises(IrisGoalPersistenceError):
         store.get_goal_run("run-1")
@@ -183,12 +186,12 @@ def test_goal_binding_and_snapshot_survive_reopening(tmp_path: Path) -> None:
     assert reopened.load_session_revision("session-1") == 0
 
 
+@pytest.mark.parametrize("memory", [True, False])
 def test_settlement_binding_write_failure_rolls_back_goal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory: bool,
 ) -> None:
     """目标完成写入后若绑定落盘失败，两项事实一起回滚并可重做。"""
-    store = SQLiteStore(tmp_path / "settle-fault.db")
+    store = InMemoryLifecycleStore() if memory else SQLiteStore(tmp_path / "settle-fault.db")
     current = _admit(store)
     current = _step(store, current, [("report_goal", {"goal_report": _report(store)}, False)])
     _finish(store, current)

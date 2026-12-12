@@ -123,16 +123,14 @@ def test_input_commit_saves_history_and_cursor_without_model_step(store: Lifecyc
     assert store.load_session("session").messages == command.message_delta
     assert store.load_session("session").context_window == command.initial_context_window
     assert store.list_events(command.run_id) == events
-    if isinstance(store, SQLiteStore):
+    if type(store) is SQLiteStore:
         assert SQLiteStore(store.path).load_session("session").context_window == _window()
     with pytest.raises(IrisRunConflictError):
         store.commit_run_input(command)
     with pytest.raises(IrisRunStateError, match="before_input"):
         store.commit_run_input(
             replace(
-                command,
-                expected_run_revision=committed.run.revision,
-                expected_session_revision=1,
+                command, expected_run_revision=committed.run.revision, expected_session_revision=1
             )
         )
     assert store.load_session("session").messages == command.message_delta
@@ -246,7 +244,7 @@ def test_compaction_replaces_window_and_fork_starts_uninitialized(store: Lifecyc
     assert saved.revision == 2
     assert committed.checkpoint.session_revision == saved.revision
     assert committed.checkpoint.checkpoint_version == 4
-    if isinstance(store, SQLiteStore):
+    if type(store) is SQLiteStore:
         reopened = SQLiteStore(store.path)
         assert reopened.load_session("session") == saved
         assert reopened.load_checkpoint(command.run_id) == committed.checkpoint
@@ -319,7 +317,10 @@ def test_checkpoint_v3_is_rejected_at_load_boundary(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="checkpoint_version"):
         RunCheckpoint.model_validate({**command.checkpoint.model_dump(), "checkpoint_version": 3})
     with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE run_checkpoints SET checkpoint_version = 3")
+        connection.execute(
+            "UPDATE run_checkpoints SET payload_json = "
+            "json_set(payload_json, '$.checkpoint_version', 3)"
+        )
     with pytest.raises(IrisRunPersistenceError):
         store.load_checkpoint(command.run_id)
 

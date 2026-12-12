@@ -110,7 +110,11 @@ async def test_before_input_recovery_preserves_bci_memory_window_and_single_goal
     assert store.load_run_context(
         result.run.run_id, include_tool_discovery=False
     ).protected_indices == (0, 1)
-    assert store._sessions["s"].read_state.last_ordinary_user_index is None
+    with store._connect() as db:
+        row = db.execute(
+            "SELECT last_ordinary_user_index FROM sessions WHERE session_id = 's'"
+        ).fetchone()
+    assert row is not None and row[0] is None
     assert store.get_goal(goal.goal_id).rounds_started == 1
     assert await second.recover(result.run.run_id) == result
     assert store.load_session("s") == session

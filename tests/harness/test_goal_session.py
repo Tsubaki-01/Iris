@@ -80,8 +80,9 @@ async def test_goal_continues_two_rounds_then_committed_report_completes(
         view = await goal_state(manager.events(), "completed")
         assert view.goal.rounds_started == 2 and not view.armed
         assert len(provider.requests) == 3
-        assert len(store._runs) == 2
-        assert all(run.phase is RunPhase.TERMINAL for run in store._runs.values())
+        runs = store.list_runs("s").items
+        assert len(runs) == 2
+        assert all(run.phase is RunPhase.TERMINAL for run in runs)
         assert store.list_unsettled_goal_runs("s") == ()
         models = [
             span
@@ -139,7 +140,7 @@ async def test_queued_user_work_precedes_goal_without_spending_goal_rounds(tmp_p
         assert (await manager.goal.get()).goal.rounds_started == 0
         provider.release.set()
         view = await goal_state(manager.events(), "paused")
-        run_ids = list(store._runs)
+        run_ids = [run.run_id for run in store.list_runs("s").items]
         assert run_ids[:2] == [first.run_id, follow_up.run_id]
         assert view.goal.rounds_started == 1 and len(run_ids) == 3
         assert store.get_goal_run(follow_up.run_id) is None
@@ -228,7 +229,7 @@ async def test_user_submit_preempts_goal_prepare_then_goal_continues(
             release.set()
             receipt = await user
         view = await goal_state(manager.events(), "paused")
-        assert list(store._runs)[0] == receipt.run_id
+        assert store.list_runs("s").items[0].run_id == receipt.run_id
         assert store.get_goal_run(receipt.run_id) is None
         assert view.goal.rounds_started == 1
         assert len(provider.requests) == 2
@@ -274,7 +275,7 @@ async def test_goal_run_accepts_real_steer_and_invalidates_early_report(tmp_path
         release.set()
         view = await goal_state(manager.events(), "paused")
         assert receipt.mode == "steer"
-        assert len(store._runs) == 1 and view.goal.rounds_started == 1
+        assert len(store.list_runs("s").items) == 1 and view.goal.rounds_started == 1
         assert any(message.text == "补充验收要求" for message in store.load_session("s").messages)
         assert store.get_goal_run(receipt.run_id).applied_report_call_id is None
     finally:
