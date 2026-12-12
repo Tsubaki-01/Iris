@@ -136,3 +136,24 @@ async def test_non_mcp_unknown_survives_middleware_replacement(tmp_path: Path) -
 
     assert caught.value is unknown
     assert caught.value.stop_receipt is receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [IrisToolOutcomeUnknownError, IrisCommandCleanupError])
+async def test_callable_propagates_control_error(
+    tmp_path: Path, error_type: type[IrisToolError]
+) -> None:
+    """函数工具保留原控制异常及其命令事实。"""
+    error = error_type("命令无法正常结算")
+
+    def run() -> None:
+        raise error
+
+    registry = ToolRegistry()
+    registry.register_function(run)
+    with pytest.raises(error_type) as caught:
+        await ToolExecutor(registry).execute_one(
+            ToolUseBlock(id="call", name="run", input={}),
+            ToolExecutionContext(workspace_root=tmp_path),
+        )
+    assert caught.value is error

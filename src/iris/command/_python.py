@@ -1,12 +1,9 @@
 """命令后端共用的 Python 启动器文本与本地源码准备。"""
-
 import tempfile
 from importlib.resources import files
 from pathlib import Path
 
-PYTHON_LOADER_SOURCE = (
-    files("iris.command").joinpath("_python_loader.py").read_text(encoding="utf-8")
-)
+PYTHON_LOADER_SOURCE = files(__package__).joinpath("_python_loader.py").read_text(encoding="utf-8")
 
 
 def write_python_source(code: str) -> Path:

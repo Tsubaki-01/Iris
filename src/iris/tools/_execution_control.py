@@ -1,7 +1,14 @@
 """工具结果已知之后，向运行时交接尚未消费的控制事实。"""
 
+import asyncio
 from dataclasses import dataclass
 
+from .. import exceptions as errors
+
+CONTROL_ERRORS = (
+    asyncio.CancelledError, errors.IrisCancellationRequestedError,
+    errors.IrisToolOutcomeUnknownError, errors.IrisCommandCleanupError,
+)
 
 @dataclass(frozen=True, slots=True)
 class ToolExecutionControl:

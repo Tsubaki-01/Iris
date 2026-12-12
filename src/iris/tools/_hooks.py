@@ -1,7 +1,5 @@
 """工具阶段的 Hook 停止事实交接与已知 body 后的命令收口。"""
 
-from __future__ import annotations
-
 import logging
 
 from ..command.models import CommandScope
@@ -14,22 +12,17 @@ logger = logging.getLogger(__name__)
 
 
 async def drain_hook_commands(
-    context: ToolExecutionContext,
-    binding: CommandBinding | None,
-    *,
-    stop_if_missing: bool = False,
+    context: ToolExecutionContext, binding: CommandBinding | None, *, stop_if_missing: bool = False,
 ) -> None:
-    """消费当前唯一收据；未知附加动作没有收据时，先停止其命令 scope。"""
+    """未知附加动作没有收据时，先停止其命令范围。"""
     slot = context.command_stop_slot
     if slot.cleanup_error is not None:
         raise slot.cleanup_error
-    if binding is None:
-        if slot.receipt is not None:
-            error = IrisCommandCleanupError("工具 Hook 有待收口的命令收据，但未配置命令依赖")
-            slot.record(cleanup_error=error)
-            raise error
-        return
     try:
+        if binding is None:
+            if slot.receipt is not None:
+                raise IrisCommandCleanupError("工具 Hook 有待收口的命令收据，但未配置命令依赖")
+            return
         if slot.receipt is None and stop_if_missing:
             operation = binding.service.stop(
                 CommandScope(str(context.metadata.get("run_id", "")), context.session_id)
@@ -44,18 +37,14 @@ async def drain_hook_commands(
 
 
 async def consume_tool_hook_control(
-    control: HookControl,
-    context: ToolExecutionContext,
-    binding: CommandBinding | None,
-    *,
+    control: HookControl, context: ToolExecutionContext, binding: CommandBinding | None, *,
     body_known: bool,
 ) -> None:
     """before 传播原控制；after 保留已知 body，未知附加动作先收口再决定停止。"""
     incoming = control.stop_slot
     if incoming is not None:
         context.command_stop_slot.record(
-            status=incoming.status,
-            receipt=incoming.receipt,
+            status=incoming.status, receipt=incoming.receipt,
             cleanup_error=incoming.cleanup_error,
         )
     if control.unknown_error is not None:
