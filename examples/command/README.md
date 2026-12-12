@@ -41,10 +41,9 @@ Python 使用当前 Iris 的解释器和预装依赖，以 `print` 返回文本�
 
 先准备本机 Linux engine，再从仓库根目录显式构建默认命令镜像。示例本身不会 pull/build、
 联网安装依赖或访问外部网络。构建可能联网，且必须使用 Iris endpoint 对应的同一本地 engine；
-自定义依赖与引擎选择见 [command 文档](../../src/iris/command/README.md#本地-docker)。
+自定义依赖与引擎选择见[命令环境参考](../../docs/reference/tools.md#5-命令环境command)。
 
 ```powershell
-$env:UV_CACHE_DIR = "$PWD\tmp\uv-cache"
 docker build --load -t iris-command:local .
 uv run --extra sandbox python -X utf8 -m examples.command.docker --run-docker
 ```

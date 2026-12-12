@@ -35,7 +35,7 @@ uv run python -m examples.web.tools --env-file .env.local --provider deepseek fe
 Search 的 `query` 连同操作符最多 128 个 Unicode 字符，`max_results` 默认为 10、上限为 50。
 搜索返回标题、URL 和供模型阅读的 `summary`；使用 `site:`、`-site:`、`after:`、`before:`
 等语法限定来源。Fetch 返回标题和完整 Markdown 正文，不接受 `--query` 或多个 URL。
-完整规则见 [Web 参数参考](../../docs/reference/tools.md#内置工具目录)与
+完整规则见 [Web 参数参考](../../docs/reference/tools.md#2-内置工具目录)与
 [DeepSeek 官方指南](https://api-docs.deepseek.com/zh-cn/guides/search/)。
 
 ### Tavily
@@ -58,7 +58,7 @@ uv run python -m examples.web.tools --env-file .env.local fetch https://docs.pyt
 
 Search 返回标题、URL 和片段，零结果仍算成功。Fetch 的 `full_content` / `excerpts` 表示
 请求模式；服务提取正文不等于原始 HTML，摘录不承诺固定字符上限。Tavily 两个接口固定使用 `basic`。
-API 参数详见 [Web 工具说明](../../src/iris/tools/README.md#web-搜索与网页读取)。
+API 参数详见 [Web 工具参考](../../docs/reference/tools.md#2-内置工具目录)。
 
 输出超过默认 50,000 字符时，executor 保存完整内容并返回预览与文件路径。默认工作区是
 `examples/web/.iris/workspace`。将输出中的真实文件路径替换下方 `ARTIFACT_PATH`：
@@ -125,5 +125,4 @@ Web 工具行为，无需真实 API key：
 uv run pytest -q tests/examples/test_web_examples.py tests/tools/test_web_tools.py tests/agents/test_tools_config.py
 ```
 
-需要手动验证真实服务时，可运行上面的示例命令。历史执行记录见
-[真实 API 验证报告](LIVE_VALIDATION.md)。
+需要手动验证真实服务时，可运行上面的示例命令。

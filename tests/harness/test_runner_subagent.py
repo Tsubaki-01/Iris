@@ -177,11 +177,13 @@ async def test_child_borrows_parent_prompt_source_without_initializing_its_own(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("readme", ["README.md", "README.en.md"])
-async def test_documented_subagent_configs_run_through_public_runner(
-    tmp_path: Path, readme: str
-) -> None:
-    source = Path(__file__).resolve().parents[2] / "src" / "iris" / "harness" / readme
+async def test_documented_subagent_configs_run_through_public_runner(tmp_path: Path) -> None:
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "docs"
+        / "guides"
+        / "skills-and-delegation.md"
+    )
     for filename, content in re.findall(
         r"```yaml\n# ([^\n]+)\n(.*?)```", source.read_text(encoding="utf-8"), re.DOTALL
     ):

@@ -3,11 +3,10 @@
 这两个示例使用固定模型响应，通过公开 `AgentRunner` 执行真实工具、流式交付与人工交互恢复。
 不需要模型 API key，也不安装 MLflow SDK。模型不会自主推理；示例用于检查观测接入和调用树。
 
-先安装采集依赖并启动独立后端，完整说明见 [observability README](../../src/iris/observability/README.md)。
+先安装采集依赖并启动独立后端，完整说明见[观测参考](../../docs/reference/media-and-streaming.md#4-观测配置与-sdkirisobservability)。
 在 MLflow 页面创建 experiment 后取得它的 ID，再在项目根目录运行：
 
 ```powershell
-$env:UV_CACHE_DIR = "$PWD\tmp\uv-cache"
 uv sync --extra observability
 uv run --extra observability python examples/observability/basic.py --experiment-id 1
 uv run --extra observability python examples/observability/streaming_child.py --experiment-id 1

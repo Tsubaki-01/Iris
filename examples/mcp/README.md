@@ -1,5 +1,3 @@
-[English](README.en.md)
-
 # 本地 MCP 示例
 
 从 Iris 仓库根目录运行，使用 Python 3.12+ 与已同步的 uv 环境。服务使用随 Iris 安装的
@@ -14,7 +12,6 @@
 不支持的时区由工具 schema 拒绝。时间结果同时通过 MCP 结构化结果和 Iris JSON artifact 保留。
 
 ```powershell
-$env:UV_CACHE_DIR = "$PWD\tmp\uv-cache"
 uv sync
 uv run iris chat examples/mcp/agent.yaml
 ```
@@ -37,10 +34,9 @@ trust_annotations 同时启用才允许默认自动调用。其他工具使用�
 不调用真实 LLM，也可以验证两个配置实际启动、调用、关闭：
 
 ```powershell
-$env:UV_CACHE_DIR = "$PWD\tmp\uv-cache"
-uv run pytest -p no:cacheprovider --basetemp="$PWD\tmp\pytest-mcp-example-check" tests/examples/test_mcp_examples.py tests/examples/test_mcp_time.py
+uv run pytest tests/examples/test_mcp_examples.py tests/examples/test_mcp_time.py
 ```
 
-重复手动运行时请选择新的 basetemp 目录。更多配置、结果 JSON artifact、恢复和限制见
-[MCP 包说明](../../src/iris/mcp/README.md)，SDK 生命周期见
-[harness 使用说明](../../src/iris/harness/README.md)。
+更多配置、结果 JSON artifact、恢复和限制见
+[MCP 参考](../../docs/reference/tools.md#4-mcp)，SDK 生命周期见
+[运行 SDK 参考](../../docs/reference/sdk.md)。

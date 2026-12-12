@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a reproducible bug in Iris
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the actual behavior vs. expected behavior.
+      placeholder: Describe the issue and the expected outcome...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Minimal `agent.yaml`, Python snippet, or `iris chat` command to reproduce.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / traceback
+      description: Paste relevant stack traces or `RunResult.error` details (redact API keys).
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, Iris commit/tag, model provider, and `api_style`.
+      placeholder: "e.g., Windows 11, Python 3.12.8, v0.1.0, deepseek (responses)"
+    validations:
+      required: true

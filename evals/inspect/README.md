@@ -118,7 +118,7 @@ Inspect 消息列表。原生执行轨迹保存到独立的 `iris_trace`，不�
 `trajectory_dir` 是必填参数；Inspect 不会自动打包自定义 store 中的本地文件。
 可将 Inspect 自己的 `log_dir` 与该目录放在同一实验输出目录下。
 离线复查时复制完整 sample 归档，按 `assets[].path` 的相对索引读取；只复制 `.eval`
-仍有轨迹 JSON，但不含外置图片或全文文件。具体结构见[轨迹 SDK](../../docs/reference/runtime.md#导出执行轨迹与引用产物)。
+仍有轨迹 JSON，但不含外置图片或全文文件。具体结构见[轨迹 SDK](../../docs/reference/sdk.md#7-轨迹导出与离线归档)。
 
 `iris` 保留收尾前的评测结果，`iris_trace` 反映收尾后的 store；例如原始 WAITING
 会在后者中显示取消结算。成功、provider 失败、回调异常和取消都会尝试导出。
@@ -138,7 +138,7 @@ uv run --group eval mypy evals/inspect
 
 未安装 `eval` 依赖组时，这组测试会跳过。
 
-实现入口：[solver.py](solver.py)；SDK 说明：[Python SDK 入门](../../docs/getting-started/python-sdk.md)和[运行时参考](../../docs/reference/runtime.md)；
+实现入口：[solver.py](solver.py)；SDK 说明：[Python SDK 入门](../../docs/getting-started/python-sdk.md)和[运行 SDK 参考](../../docs/reference/sdk.md)；
 外部接口参考：[Inspect Solvers](https://inspect.aisi.org.uk/solvers.html)。
 
 返回：[评测入口](../README.md)。
