@@ -154,7 +154,7 @@ async def test_ineligible_host_session_does_not_block_unrelated_request(
         assert not waiting_task.done()
         await asyncio.sleep(0.05)
         assert len(provider.requests) == 1
-        assert coordinator._evolution_task is None and coordinator._timer is not None
+        assert coordinator._evolution.task is None and coordinator._timer is not None
         assert coordinator._timer.when() > asyncio.get_running_loop().time()
     finally:
         await runner.aclose()
@@ -220,7 +220,7 @@ async def test_ineligible_manual_revision_does_not_skip_automatic_idle(
         )
         await asyncio.wait_for(probed.wait(), 2)
         async with asyncio.timeout(2):
-            while coordinator._evolution_task is not None:
+            while coordinator._evolution.task is not None:
                 await asyncio.sleep(0)
         assert provider.requests == []
         assert all(
@@ -228,7 +228,7 @@ async def test_ineligible_manual_revision_does_not_skip_automatic_idle(
         )
         assert not pending.done()
         coordinator._quiet_until = asyncio.get_running_loop().time()
-        project = next(iter(coordinator._projects.values()))
+        project = next(iter(coordinator._evolution.resources.values()))
         project.ready_at = 0
         coordinator._schedule()
         async with asyncio.timeout(2):
@@ -279,7 +279,7 @@ async def test_persistent_blocked_revision_keeps_probe_after_other_revision_fini
     try:
         await coordinator.prepare()
         async with asyncio.timeout(2):
-            while service.store.revision_result(ready.id) is None or coordinator._evolution_task:
+            while service.store.revision_result(ready.id) is None or coordinator._evolution.task:
                 await asyncio.sleep(0.01)
         assert service.store.read_learning_readiness().sources == ()
         assert service.store.revision_result(blocked.id) is None

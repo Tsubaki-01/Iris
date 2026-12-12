@@ -96,10 +96,10 @@ async def test_busy_admission_rejects_before_queue_or_event_side_effects(tmp_pat
     steer = await manager.submit("steer-1", mode="steer")
     follow_up = await manager.submit("follow-up-1", mode="follow_up")
     before = (
-        manager._pending.steer_count,
-        manager._pending.follow_up_count,
-        manager._event_buffer.buffered_submission_event_count,
-        manager._event_buffer.reserved_terminal_slots,
+        len(manager._steer),
+        len(manager._follow_up),
+        len(manager._event_buffer.pending),
+        manager._event_buffer.reserved,
     )
 
     with pytest.raises(IrisRunStateError, match="steer.*容量"):
@@ -109,10 +109,10 @@ async def test_busy_admission_rejects_before_queue_or_event_side_effects(tmp_pat
 
     assert (
         (
-            manager._pending.steer_count,
-            manager._pending.follow_up_count,
-            manager._event_buffer.buffered_submission_event_count,
-            manager._event_buffer.reserved_terminal_slots,
+            len(manager._steer),
+            len(manager._follow_up),
+            len(manager._event_buffer.pending),
+            manager._event_buffer.reserved,
         )
         == before
         == (1, 1, 2, 2)
@@ -154,8 +154,8 @@ async def test_submission_event_capacity_reserves_terminal_before_accepting(tmp_
         if isinstance(first, SubmissionEvent):
             break
     assert first.submission_id == accepted.submission_id and first.state == "pending"
-    assert manager._event_buffer.buffered_submission_event_count == 0
-    assert manager._event_buffer.reserved_terminal_slots == 1
+    assert len(manager._event_buffer.pending) == 0
+    assert manager._event_buffer.reserved == 1
 
     await manager.close()
     remaining = [event async for event in stream]
@@ -165,8 +165,8 @@ async def test_submission_event_capacity_reserves_terminal_before_accepting(tmp_
         if isinstance(event, SubmissionEvent) and event.submission_id == accepted.submission_id
     ]
     assert [(event.state, event.reason) for event in terminal] == [("failed", "session_closed")]
-    assert manager._event_buffer.buffered_submission_event_count == 0
-    assert manager._event_buffer.reserved_terminal_slots == 0
+    assert len(manager._event_buffer.pending) == 0
+    assert manager._event_buffer.reserved == 0
     provider.release.set()
 
 
@@ -189,14 +189,14 @@ async def test_no_consumer_keeps_all_manager_containers_within_small_limits(tmp_
         await manager.submit(f"steer-{index}", mode="steer")
         await manager.submit(f"follow-up-{index}", mode="follow_up")
 
-    assert manager._pending.steer_count == 2
-    assert manager._pending.follow_up_count == 2
+    assert len(manager._steer) == 2
+    assert len(manager._follow_up) == 2
     assert (
-        manager._event_buffer.buffered_submission_event_count
-        + manager._event_buffer.reserved_terminal_slots
+        len(manager._event_buffer.pending)
+        + manager._event_buffer.reserved
         == 8
     )
-    assert manager._event_buffer.tracked_run_count == 1
+    assert len(manager._event_buffer._run_trackers) == 1
     await manager.close()
     provider.release.set()
 

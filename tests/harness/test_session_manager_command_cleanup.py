@@ -7,6 +7,7 @@ import pytest
 
 from iris.exceptions import IrisCommandCleanupError, IrisRunStateError
 from iris.harness import AgentRunner, SessionManager
+from iris.hitl import PermissionInteractionResponse
 from iris.lifecycle import RunPhase, RunResult, RunStopReason
 from iris.message import ToolUseBlock
 from iris.store import InMemoryLifecycleStore
@@ -60,7 +61,7 @@ async def test_active_cleanup_failure_interrupt_retries_before_follow_up(
 async def test_waiting_cancel_cleanup_failure_keeps_answer_and_steer_disabled(
     tmp_path: Path,
 ) -> None:
-    """取消清理失败仍保留 durable cancellation，控制投影不重新开放输入。"""
+    """取消清理失败仍保留 durable cancellation，拒绝新的 steer 和回答。"""
     registry = ToolRegistry()
     registry.register_function(lambda: "write", name="write", capabilities={ToolCapability.WRITE})
     runner = AgentRunner(
@@ -76,21 +77,26 @@ async def test_waiting_cancel_cleanup_failure_keeps_answer_and_steer_disabled(
     service = ControlledService()
     bind_service(runner, service)
     manager = SessionManager(runner, "waiting-cancel")
-    await manager.submit("写入")
-    await _wait_until(lambda: "resume" in manager.snapshot().allowed_commands)
+    receipt = await manager.submit("写入")
+    await _wait_until(lambda: manager._current_task is None)
     service.fail = True
     await manager.interrupt()
     task = manager._interrupt_task
     with pytest.raises(IrisCommandCleanupError):
         await task
     await _wait_until(lambda: manager._current_task is None)
-    snapshot = manager.snapshot()
-    assert snapshot.run.cancellation_requested_at is not None
-    assert snapshot.driver_state == "detached"
-    assert not {"steer", "resume"}.intersection(snapshot.allowed_commands)
+    run = runner.get_run(receipt.run_id)
+    assert run.cancellation_requested_at is not None
+    with pytest.raises(IrisRunStateError):
+        await manager.submit("调整", mode="steer")
+    with pytest.raises(IrisRunStateError):
+        await manager.admit_resume(
+            interaction_id=run.pending_interaction_id,
+            response=PermissionInteractionResponse(decision="approve"),
+        )
     service.fail = False
     service.release()
-    assert (await manager.restore(snapshot.current_run_id)).disposition == "settled"
+    assert (await manager.restore(receipt.run_id)).disposition == "settled"
     await manager.close(cancel_run=True)
     await runner.aclose()
 

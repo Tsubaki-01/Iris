@@ -5,8 +5,7 @@ from pathlib import Path
 import pytest
 
 from iris.exceptions import IrisConfigError
-from iris.harness._recovery_bindings import (
-    describe_configured_memory,
+from iris.harness.recovery_point import (
     describe_memory_state,
     validate_memory_restore,
 )
@@ -28,7 +27,7 @@ def test_configured_memory_mismatch_does_not_create_files(
     value: str,
 ) -> None:
     config = MemoryConfig(enabled=True)
-    expected = describe_configured_memory(config, workspace=tmp_path)
+    expected = describe_memory_state(config, None, tmp_path)
     with pytest.raises(IrisConfigError):
         validate_memory_restore(
             config.model_copy(update={field: value}), None, workspace=tmp_path, expected=expected
@@ -40,7 +39,7 @@ def test_injected_memory_uses_actual_paths_and_disabled_ignores_injection(tmp_pa
     service = MemoryService(
         SQLiteMemoryStore(tmp_path / "custom.db"), mirror=FileMemoryMirror(tmp_path / "projection")
     )
-    expected = describe_memory_state(service, workspace=tmp_path, namespace="project")
+    expected = describe_memory_state(MemoryConfig(enabled=True), service, tmp_path)
     validate_memory_restore(
         MemoryConfig(enabled=True), service, workspace=tmp_path, expected=expected
     )

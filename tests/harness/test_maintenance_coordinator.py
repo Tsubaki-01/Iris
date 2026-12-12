@@ -66,7 +66,7 @@ async def test_memory_worker_resets_ended_trace_but_keeps_business_context(
     class Generation(StaticProvider):
         async def complete(self, request: LLMRequest) -> LLMResponse:
             seen_markers.append(marker.get())
-            assert generation_worker.get() is coordinator._worker
+            assert generation_worker.get() is coordinator._memory.worker
             generated.set()
             return text_response('{"observations": []}')
 
@@ -80,7 +80,7 @@ async def test_memory_worker_resets_ended_trace_but_keeps_business_context(
 
     def read_in_worker(namespace: str) -> object:
         with observation.scope("memory-io"):
-            assert generation_worker.get() is coordinator._worker
+            assert generation_worker.get() is coordinator._memory.worker
             seen_markers.append(marker.get())
             return read_sources(namespace)
 
@@ -295,10 +295,10 @@ async def test_real_worker_drain_retains_slot_and_os_lock(
     try:
         await runner.aprepare()
         assert await asyncio.to_thread(entered.wait, 2)
-        task = coordinator._task
+        task = coordinator._memory.task
         result = await asyncio.wait_for(runner.start(AgentRunRequest(input="前台继续")), 2)
         assert result.assistant_message is not None
-        assert coordinator._task is task and not task.done()
+        assert coordinator._memory.task is task and not task.done()
         resource = runner._maintenance.resource
         peer_lock = FileLock(resource.lock_path, timeout=0)
         with pytest.raises(Timeout):
@@ -317,7 +317,7 @@ async def test_real_worker_drain_retains_slot_and_os_lock(
         release.set()
         await asyncio.wait_for(asyncio.shield(closing), 2)
         with peer_lock:
-            assert not coordinator._worker.busy
+            assert not coordinator._memory.worker.busy
         assert len(released_at) == len(drained_at) == 1
         assert released_at[0] >= drained_at[0]
         assert not any(
@@ -362,10 +362,10 @@ async def test_cancellation_suppressing_provider_cannot_commit_and_retains_lock(
     second.bind_maintenance(coordinator)
     await first.aprepare()
     await asyncio.wait_for(entered.wait(), 2)
-    task = coordinator._task
+    task = coordinator._memory.task
     await asyncio.wait_for(second.start(AgentRunRequest(input="前台立即入场")), 2)
     await asyncio.wait_for(cancelled.wait(), 2)
-    assert coordinator._task is task and not task.done()
+    assert coordinator._memory.task is task and not task.done()
     lock = FileLock(first._maintenance.resource.lock_path, timeout=0)
     with pytest.raises(Timeout):
         lock.acquire()
@@ -376,7 +376,7 @@ async def test_cancellation_suppressing_provider_cannot_commit_and_retains_lock(
     await asyncio.wait_for(closing, 2)
     assert service.generation_state("project").pending_episodes == 1
     with lock:
-        assert coordinator._task is None
+        assert coordinator._memory.task is None
     await first.aclose()
     await second.aclose()
 
@@ -488,10 +488,12 @@ async def test_missing_lifecycle_reader_retains_pending_after_restart(tmp_path: 
     second = configured_runner(tmp_path, service)
     second.bind_maintenance(restarted, memory=binding)
     await second.aprepare()
-    await asyncio.sleep(0.05)
+    async with asyncio.timeout(2):
+        while restarted._memory.task or not second._maintenance.resource.probe_only:
+            await asyncio.sleep(0.005)
     assert service.generation_provider.requests == []
     assert service.generation_state("project").pending_episodes == 1
-    assert restarted._task is None and restarted._timer is not None
+    assert restarted._memory.task is None and restarted._timer is not None
     assert restarted._timer.when() > asyncio.get_running_loop().time()
     await second.aclose()
     await restarted.aclose()
@@ -539,7 +541,7 @@ async def test_lock_busy_retries_without_activity_and_yields_to_other_resource(
         assert len(cycles) == 1
         assert cycles[0].attributes["iris.maintenance.database"] == str(tmp_path / "second.db")
         assert first._maintenance.resource.ready_at > asyncio.get_running_loop().time()
-        assert coordinator._task is None
+        assert coordinator._memory.task is None
     finally:
         lock.release()
     deadline = asyncio.get_running_loop().time() + 2
@@ -608,7 +610,7 @@ async def test_overview_failure_does_not_retry_after_own_dream_notification(tmp_
     expected = ["generation", "generation", "overview"]
     assert [request.model for request in provider.requests] == expected
     assert service.generation_state("project").item_revision == 2
-    assert coordinator._task is None and coordinator._timer is None
+    assert coordinator._memory.task is None and coordinator._timer is None
     await runner.aclose()
     await asyncio.sleep(0.05)
     assert [request.model for request in provider.requests] == expected

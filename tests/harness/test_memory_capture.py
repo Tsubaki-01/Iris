@@ -15,7 +15,7 @@ from iris.harness import (
     MemoryMaintenanceBinding,
     SessionManager,
 )
-from iris.harness._memory_capture import capture_episode, capture_source
+from iris.harness._capture import capture_episode, capture_source
 from iris.hitl import PermissionInteractionResponse
 from iris.lifecycle import (
     AgentRunRequest,

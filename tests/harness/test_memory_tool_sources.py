@@ -40,9 +40,9 @@ class SourceGenerationProvider(StaticProvider):
 async def wait_for_maintenance(coordinator: MaintenanceCoordinator) -> None:
     """等到本轮真实调度与捕获通知收口，不以固定 sleep 猜模型是否执行。"""
     async with asyncio.timeout(5):
-        while coordinator._task is not None or any(
+        while coordinator._memory.task is not None or any(
             resource.dirty and not resource.probe_only
-            for resource in coordinator._resources.values()
+            for resource in coordinator._memory.resources.values()
         ):
             await asyncio.sleep(0)
 

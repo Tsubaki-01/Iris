@@ -35,8 +35,8 @@ from ..harness import (
     RuntimeExecutionOptions,
     SessionManager,
     SubmissionEvent,
+    build_project_evolution_binding,
 )
-from ..harness.evolution import build_project_evolution_binding
 from ..harness.streaming import CommandCleanupFailed, LiveFact
 from ..hitl import (
     HumanInteraction,

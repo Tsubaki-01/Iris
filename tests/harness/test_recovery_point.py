@@ -14,7 +14,7 @@ from iris.exceptions import (
     IrisRunStateError,
 )
 from iris.harness import AgentRunner, recovery_point
-from iris.harness._recovery_files import SnapshotStorage
+from iris.harness.recovery_point import SnapshotStorage
 from iris.lifecycle import AgentRunRequest
 from iris.store import SQLiteStore
 

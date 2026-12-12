@@ -38,8 +38,7 @@ from iris.harness import (
     MemoryMaintenanceBinding,
     ProjectEvolutionBinding,
 )
-from iris.harness._capture import RunCapture
-from iris.harness._capture_records import capture_records
+from iris.harness._capture import RunCapture, capture_records
 from iris.lifecycle import AgentRunRequest, FinishRun, RunStopReason
 from iris.lifecycle.history import RunMessageSlice
 from iris.memory import MemoryObserveInput
@@ -113,7 +112,7 @@ async def test_evolution_worker_resets_ended_trace_but_keeps_business_context(
     class ObservedEvolution(ControlledEvolution):
         async def maintain_cycle(self, *, scope: EvolutionMaintenanceScope) -> EvolutionResult:
             worker = generation_worker.get()
-            assert worker is coordinator._evolution_worker
+            assert worker is coordinator._evolution.worker
 
             def in_worker() -> None:
                 with observation.scope("evolution-io"):
@@ -238,9 +237,9 @@ async def test_memory_and_evolution_run_concurrently_and_cancel_independently(
         project.attachments -= 1
         await coordinator.unbind_evolution(binding)
         assert evolution.cancelled.is_set()
-        assert coordinator._task is not None and not coordinator._task.done()
+        assert coordinator._memory.task is not None and not coordinator._memory.task.done()
         memory_release.set()
-        task = coordinator._task
+        task = coordinator._memory.task
         await asyncio.wait_for(asyncio.shield(task), 2)
         assert memory.generation_state("project").pending_episodes == 0
     finally:
@@ -296,7 +295,7 @@ async def test_foreground_cancels_both_lanes_without_waiting(tmp_path: Path) -> 
         coordinator._foreground_enter()
         await asyncio.wait_for(memory_cancelled.wait(), 2)
         await asyncio.wait_for(evolution.cancelled.wait(), 2)
-        assert coordinator._worker is not coordinator._evolution_worker
+        assert coordinator._memory.worker is not coordinator._evolution.worker
     finally:
         await coordinator.aclose()
 
@@ -598,14 +597,14 @@ async def test_project_worker_drain_keeps_lock_and_explicit_waiter_ends_on_close
     closing: asyncio.Task[None] | None = None
     try:
         assert await asyncio.to_thread(entered.wait, 2)
-        task = coordinator._evolution_task
+        task = coordinator._evolution.task
         coordinator._foreground_enter()
         lock = FileLock(tmp_path / ".iris" / "evolution.lock", timeout=0)
         with pytest.raises(Timeout):
             lock.acquire()
         closing = asyncio.create_task(coordinator.aclose())
         await asyncio.sleep(0)
-        assert not closing.done() and coordinator._evolution_task is task
+        assert not closing.done() and coordinator._evolution.task is task
         assert not any(
             span.name == "iris.maintenance.cycle" for span in exporter.get_finished_spans()
         )
@@ -614,7 +613,7 @@ async def test_project_worker_drain_keeps_lock_and_explicit_waiter_ends_on_close
         with pytest.raises(asyncio.CancelledError):
             await requested
         with lock:
-            assert not coordinator._evolution_worker.busy
+            assert not coordinator._evolution.worker.busy
         assert len(released_at) == len(drained_at) == 1
         assert released_at[0] >= drained_at[0]
         assert not any(

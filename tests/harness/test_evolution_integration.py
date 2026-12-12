@@ -9,8 +9,7 @@ import yaml
 
 from iris.agents import AgentConfig, load_agent_config
 from iris.evolution.models import EvolutionResult, RevisionRequest, RevisionTarget
-from iris.harness import AgentRunner, MaintenanceCoordinator
-from iris.harness.evolution import build_project_evolution_binding
+from iris.harness import AgentRunner, MaintenanceCoordinator, build_project_evolution_binding
 from iris.lifecycle import AgentRunRequest, RunStopReason
 from iris.message import LLMRequest, LLMResponse, ToolUseBlock
 from iris.prompts import PromptSource

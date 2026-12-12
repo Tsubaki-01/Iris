@@ -41,6 +41,21 @@ class RecordingObserver:
         self.events.append(event)
 
 
+class BusyProvider(DelayedProvider):
+    """第一轮模型调用等待 CLI 完成第二次提交。"""
+
+    def __init__(self) -> None:
+        super().__init__(delay=0)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """在模型调用和输入线程之间同步忙碌窗口。"""
+        self.started.set()
+        assert await asyncio.to_thread(self.release.wait, 3)
+        return await super().complete(request)
+
+
 def _started_run_ids(observer: RecordingObserver) -> list[str]:
     """返回 observer 看到的 run.started 对应 run id。"""
     return [event.run_id for event in observer.events if event.kind is RunEventKind.RUN_STARTED]
@@ -48,7 +63,7 @@ def _started_run_ids(observer: RecordingObserver) -> list[str]:
 
 def test_busy_plain_text_steers_current_run(tmp_path: Path) -> None:
     """Busy 普通文本必须进入当前 run，而不是等 terminal 后新建 run。"""
-    provider = DelayedProvider(delay=0.02)
+    provider = BusyProvider()
     store = InMemoryLifecycleStore()
     observer = RecordingObserver()
     runner = AgentRunner(
@@ -68,8 +83,10 @@ def test_busy_plain_text_steers_current_run(tmp_path: Path) -> None:
         if input_index == 1:
             return "开始"
         if input_index == 2:
+            assert provider.started.wait(2)
             return "调整方向"
-        assert finished.wait(1)
+        provider.release.set()
+        assert finished.wait(2)
         return "/exit"
 
     def write_output(message: str) -> None:
@@ -98,7 +115,7 @@ def test_busy_plain_text_steers_current_run(tmp_path: Path) -> None:
 
 def test_follow_up_command_queues_next_run(tmp_path: Path) -> None:
     """Busy /follow-up 必须等当前 run terminal 后创建下一 run。"""
-    provider = DelayedProvider(delay=0.02)
+    provider = BusyProvider()
     store = InMemoryLifecycleStore()
     observer = RecordingObserver()
     runner = AgentRunner(
@@ -118,8 +135,10 @@ def test_follow_up_command_queues_next_run(tmp_path: Path) -> None:
         if input_index == 1:
             return "第一轮"
         if input_index == 2:
+            assert provider.started.wait(2)
             return "/follow-up 第二轮"
-        finished.wait(1)
+        provider.release.set()
+        assert finished.wait(2)
         return "/exit"
 
     def write_output(message: str) -> None:

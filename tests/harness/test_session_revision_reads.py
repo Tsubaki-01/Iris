@@ -9,7 +9,7 @@ import pytest
 from iris.exceptions import IrisRunRecoveryError
 from iris.harness import AgentRunner
 from iris.harness._commit_port import StoreRuntimeCommitPort
-from iris.harness._events import _RunEventCollector
+from iris.harness.streaming import _RunEventCollector
 from iris.lifecycle import AgentRunRequest, LifecycleStore, SessionSnapshot
 from iris.store import InMemoryLifecycleStore, SQLiteStore
 

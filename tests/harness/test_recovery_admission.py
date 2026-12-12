@@ -31,6 +31,17 @@ def recovery_runner(tmp_path: Path, *, enabled: bool = True, goal: bool = False)
 
 
 @pytest.mark.asyncio
+async def test_snapshot_manager_can_reattach_after_close(tmp_path: Path) -> None:
+    """关闭旧管理器后，同一 Runner 能再次管理同一个会话。"""
+    runner = recovery_runner(tmp_path)
+    first = SessionManager(runner, "session")
+    await first.close()
+    second = SessionManager(runner, "session")
+    await second.close()
+    await runner.aclose()
+
+
+@pytest.mark.asyncio
 async def test_optional_owner_and_normal_operations_overlap(tmp_path: Path) -> None:
     disabled = recovery_runner(tmp_path / "disabled", enabled=False)
     assert disabled._recovery is None
@@ -93,11 +104,10 @@ async def test_actual_task_outlives_waiter(tmp_path: Path) -> None:
 async def test_manager_rejects_before_mutation(tmp_path: Path) -> None:
     runner = recovery_runner(tmp_path)
     manager = SessionManager(runner, session_id="session")
-    before = manager.snapshot()
     runner._recovery.begin_snapshot()
     with pytest.raises(IrisRunStateError):
         await manager.submit("test")
-    assert manager.snapshot() == before
+    assert manager._current_run_id is None and not manager._managed_tasks
     runner._recovery.release_execution()
     await manager.close()
     await runner.aclose()
@@ -214,7 +224,6 @@ async def test_restore_resume_cancel_and_close_respect_snapshot_boundary(tmp_pat
 
     runner = recovery_runner(tmp_path)
     manager = SessionManager(runner, "s")
-    before = manager.snapshot()
     runner._recovery.begin_snapshot()
     with pytest.raises(IrisRunStateError, match="快照"):
         await manager.restore("missing")
@@ -224,7 +233,7 @@ async def test_restore_resume_cancel_and_close_respect_snapshot_boundary(tmp_pat
         )
     with pytest.raises(IrisRunStateError, match="快照"):
         runner.request_cancel("missing")
-    assert manager.snapshot() == before
+    assert manager._current_run_id is None and not manager._managed_tasks
     closing = asyncio.create_task(manager.close(cancel_run=True))
     await asyncio.sleep(0)
     assert not manager._closed and not closing.done()

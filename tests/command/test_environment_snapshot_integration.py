@@ -14,7 +14,7 @@ from examples.command._scripted import ScriptedProvider, done, require_completed
 from examples.lifecycle.environment_recovery import _probe_wheel, build_demo_config
 from iris.command.models import CommandRequest, CommandScope, PythonCode
 from iris.harness import AgentRunner
-from iris.harness._recovery_files import SnapshotStorage
+from iris.harness.recovery_point import SnapshotStorage
 from iris.lifecycle import AgentRunRequest, RunPhase
 
 from ..harness.test_environment_restore import vacate

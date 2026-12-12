@@ -16,6 +16,7 @@ from ..hooks._dispatch_types import CommandHookRegistration, HookControl
 from ..hooks.dispatcher import HookDispatcher
 from ..hooks.models import RunFinishedEvent, RunStartedEvent
 from ..lifecycle import RunRecord, RunResult, RunSnapshot, RunStopReason, snapshot_run
+from ._command_lifecycle import retrieve_exception, wait_for_cleanup
 
 if TYPE_CHECKING:
     from ..runtime import RuntimeActivationInput
@@ -23,17 +24,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True, slots=True)
-class HookStartControl:
-    """START 的控制事实；runner 依当前 signal 映射既有结算意图。"""
-
-    control: HookControl
-
-
 async def run_started(
     runner: AgentRunner, active: ActiveActivation, activation: RuntimeActivationInput
-) -> HookStartControl | None:
+) -> HookControl | None:
     """在已建立 active.task 的 START 内派发，不构造虚假 engine cursor。"""
     environment = runner.runtime.environment
     dispatcher = environment.hook_dispatcher
@@ -42,24 +35,17 @@ async def run_started(
     run = cast(RunRecord, runner.store.load_run(activation.run_id))
     outcome = await dispatcher.dispatch(
         RunStartedEvent(
-            agent_id=run.agent_id,
-            session_id=run.session_id,
-            run_id=run.run_id,
-            activation_id=activation.activation_id,
-            workspace=str(environment.workspace_root),
-            occurred_at=runner._now(),
-            run=snapshot_run(run),
-            input=run.request.input,
+            agent_id=run.agent_id, session_id=run.session_id, run_id=run.run_id,
+            activation_id=activation.activation_id, workspace=str(environment.workspace_root),
+            occurred_at=runner._now(), run=snapshot_run(run), input=run.request.input,
         ),
         cancellation=active.signal,
     )
-    return None if outcome.control is None else HookStartControl(outcome.control)
-
+    return outcome.control
 
 @dataclass(slots=True)
 class FinishedHook:
     """一个新终态 producer 登记的实际任务及其独立完成通知。"""
-
     run_id: str
     session_id: str
     activation_id: str | None
@@ -74,10 +60,8 @@ class FinishedHook:
     cancel_error: asyncio.CancelledError | None = None
     error: IrisCommandCleanupError | None = None
 
-
 class HookLifecycle:
     """root 共享 finished owner 与新 Run 准入错误；child 仅借用本实例。"""
-
     def __init__(self, root: AgentRunner) -> None:
         """保留当前进程的任务与订阅，不恢复或补发历史 Hook。"""
         self.root = root
@@ -102,11 +86,6 @@ class HookLifecycle:
             for entry in self._finished.values()
         )
 
-    def has_pending_run(self, run_id: str) -> bool:
-        """供已终态驱动路径判断是否需要显式取消 owner。"""
-        entry = self._finished.get(run_id)
-        return entry is not None and not entry.completion.is_set()
-
     def check_admission(self, session_id: str) -> None:
         """只约束新 Run；原资源错误优先于同 session 的完成等待。"""
         if self.admission_error is not None:
@@ -127,11 +106,7 @@ class HookLifecycle:
                 del self._subscribers[session_id]
 
     def register_finished(
-        self,
-        runner: AgentRunner,
-        run: RunRecord | RunSnapshot,
-        *,
-        stop_reason: RunStopReason,
+        self, runner: AgentRunner, run: RunRecord | RunSnapshot, *, stop_reason: RunStopReason,
         activation_id: str | None = None,
     ) -> FinishedHook | None:
         """同步提交前登记唯一 owner；没有适用处理器时不改变现有并发。"""
@@ -149,18 +124,15 @@ class HookLifecycle:
         if run.run_id in self._finished:
             return None
         entry = FinishedHook(
-            run_id=run.run_id,
-            session_id=run.session_id,
-            activation_id=activation_id,
-            workspace=str(environment.workspace_root),
-            dispatcher=dispatcher,
+            run_id=run.run_id, session_id=run.session_id, activation_id=activation_id,
+            workspace=str(environment.workspace_root), dispatcher=dispatcher,
             binding=environment.command_binding,
             publication=asyncio.get_running_loop().create_future(),
             cancel_requested=run.session_id in self._cancelling_sessions,
         )
         self._finished[run.run_id] = entry
         entry.task = asyncio.create_task(self._run_finished(entry))
-        entry.task.add_done_callback(_retrieve_exception)
+        entry.task.add_done_callback(retrieve_exception)
         return entry
 
     def withdraw_finished(self, entry: FinishedHook | None) -> None:
@@ -214,18 +186,13 @@ class HookLifecycle:
         if entry is None:
             return
         task = cast(asyncio.Task[None], entry.task)
-        if not task.done() and not entry.cancel_requested:
+        if not task.done() and not entry.cancel_requested:  # 仅首次取消实际任务
             entry.cancel_requested = True
             if entry.started:
                 task.cancel()
             elif not entry.publication.done():
                 entry.publication.set_result(None)
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-        task.result()
+        await wait_for_cleanup(task)
         if entry.error is not None:
             raise entry.error
 
@@ -248,34 +215,25 @@ class HookLifecycle:
     async def _run_finished(self, entry: FinishedHook) -> None:
         """只操作新终态后的附加动作，永不再次 finish 或写 PendingSettlement。"""
         entry.started = True
-        result: RunResult | None = None
         try:
             result = await entry.publication
             if result is None or entry.cancel_requested:
                 return
-            outcome = await entry.dispatcher.dispatch(
-                RunFinishedEvent(
-                    agent_id=result.run.agent_id,
-                    session_id=entry.session_id,
-                    run_id=entry.run_id,
-                    activation_id=entry.activation_id,
-                    workspace=entry.workspace,
-                    occurred_at=self.root._now(),
-                    result=result,
-                ),
-                cancellation=None,
+            event = RunFinishedEvent(
+                agent_id=result.run.agent_id, session_id=entry.session_id, run_id=entry.run_id,
+                activation_id=entry.activation_id, workspace=entry.workspace,
+                occurred_at=self.root._now(), result=result,
             )
-            if outcome.control is not None:
-                if isinstance(outcome.control.error, asyncio.CancelledError):
-                    entry.cancel_error = outcome.control.error
-                await self._drain_finished(entry, outcome.control)
-        except asyncio.CancelledError as error:
-            entry.cancel_error = error
-            if result is not None:
-                try:
-                    await self._drain_finished(entry, HookControl("task_cancelled", error))
-                except IrisCommandCleanupError as cleanup_error:
-                    self._record_failure(entry, cleanup_error)
+            try:
+                control = (await entry.dispatcher.dispatch(event, cancellation=None)).control
+            except asyncio.CancelledError as exc:
+                control = HookControl("task_cancelled", exc)
+            if control is not None:
+                if isinstance(control.error, asyncio.CancelledError):
+                    entry.cancel_error = control.error
+                await self._drain_finished(entry, control)
+        except asyncio.CancelledError:
+            return
         except IrisCommandCleanupError as error:
             self._record_failure(entry, error)
         finally:
@@ -308,13 +266,8 @@ class HookLifecycle:
                     CommandScope(entry.run_id, entry.session_id)
                 ).wait_drained()
 
-        task = asyncio.create_task(drain())
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError as error:
-                entry.cancel_error = entry.cancel_error or error
-        task.result()
+        cancelled = await wait_for_cleanup(asyncio.create_task(drain()))
+        entry.cancel_error = entry.cancel_error or cancelled
         if control.unknown_error is not None:
             logger.warning("run.finished 附加动作结果未知，命令已收口：%s", control.unknown_error)
 
@@ -340,9 +293,3 @@ class HookLifecycle:
                     callback()
                 except Exception:
                     logger.exception("finished Hook 完成通知失败 session=%s", session_id)
-
-
-def _retrieve_exception(task: asyncio.Task[None]) -> None:
-    """即使没有驱动者等待，也取回实际 owner 的异常。"""
-    if not task.cancelled():
-        task.exception()

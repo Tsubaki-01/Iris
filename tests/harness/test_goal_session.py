@@ -330,14 +330,14 @@ async def test_resume_during_start_registration_arms_after_actual_takeover(
     runner = AgentRunner.from_config(goal_config(tmp_path), provider=provider)
     manager = SessionManager(runner, "s")
     entered, release = asyncio.Event(), asyncio.Event()
-    original = runner._run_start_activation
+    original = runner._activate
 
     async def delayed_registration(*args: object, **kwargs: object) -> object:
         entered.set()
         await release.wait()
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(runner, "_run_start_activation", delayed_registration)
+    monkeypatch.setattr(runner, "_activate", delayed_registration)
     try:
         await manager.goal.create("注册后继续推进", max_rounds=2)
         async with asyncio.timeout(5):

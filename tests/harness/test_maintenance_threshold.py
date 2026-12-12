@@ -135,7 +135,7 @@ async def test_memory_waits_for_ten_runs_and_projects_waiting_state(
             assert memory.generation_state("project").latest_results == ()
             assert generated.requests == []
             assert all(
-                fact.resource.cycle_id is None
+                fact.resource == view
                 for fact in publisher.facts[facts_before_probe:]
                 if isinstance(fact, MaintenanceChanged)
             )
@@ -296,7 +296,7 @@ async def test_failed_learning_does_not_retry_on_material_probe(tmp_path: Path) 
     try:
         await _runs(runner, 10)
         coordinator._foreground_exit()
-        await _until(lambda: bool(generated.requests) and coordinator._task is None)
+        await _until(lambda: bool(generated.requests) and coordinator._memory.task is None)
         await asyncio.sleep(1.1)
         assert len(generated.requests) == 1
         assert coordinator.snapshot().resources[0].state != "waiting_for_materials"
