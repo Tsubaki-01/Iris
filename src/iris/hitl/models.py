@@ -9,234 +9,147 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import (
-    AfterValidator,
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationInfo,
-    field_validator,
-    model_validator,
-)
+import pydantic as p
 
 
 class InteractionKind(StrEnum):
     """人工交互的请求类别。"""
-
     PERMISSION = "permission"
     QUESTION = "question"
 
-
 class InteractionStatus(StrEnum):
     """人工响应的生命周期状态。"""
-
     PENDING = "pending"
     RESOLVED = "resolved"
     CLOSED = "closed"
 
-
 class SubagentExpiryOwner(StrEnum):
     """Sub Agent proxy 最早到期期限的归属。"""
-
     PARENT_RUN_DEADLINE = "parent_run_deadline"
     PARENT_INTERACTION_TIMEOUT = "parent_interaction_timeout"
     CHILD_INTERACTION_EXPIRY = "child_interaction_expiry"
     CHILD_EFFECTIVE_DEADLINE = "child_effective_deadline"
     OUTER_TOOL_TIMEOUT = "outer_tool_timeout"
 
+def _required(value: str, info: p.ValidationInfo) -> str:
+    if not (text := value.strip()):
+        raise ValueError(f"{info.field_name} 不能为空")
+    return text
 
-def _new_interaction_id() -> str:
-    return f"int_{uuid.uuid4().hex}"
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _validate_json_safe(value: Any, *, field_name: str) -> Any:
-    try:
-        json.dumps(value, allow_nan=False, sort_keys=True)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field_name} 必须是 JSON-safe 数据") from exc
-    return value
-
-
-def _trim_required(value: str, *, field_name: str) -> str:
-    value = value.strip()
-    if not value:
-        raise ValueError(f"{field_name} 不能为空")
-    return value
-
-
-def _validate_text(value: str, info: ValidationInfo) -> str:
-    return _trim_required(value, field_name=str(info.field_name))
-
-
-_RequiredText = Annotated[str, AfterValidator(_validate_text)]
-
+_RequiredText = Annotated[str, p.AfterValidator(_required)]
+_AwareUTC = Annotated[p.AwareDatetime, p.AfterValidator(lambda value: value.astimezone(UTC))]
+_Fingerprint = Annotated[str, p.Field(pattern=r"^[0-9a-f]{64}$")]
 
 def make_call_fingerprint(
-    *,
-    session_id: str,
-    run_id: str,
-    tool_call_id: str,
-    tool_name: str,
-    arguments: dict[str, Any],
+    *, session_id: str, run_id: str, tool_call_id: str, tool_name: str, arguments: dict[str, Any],
     workspace_root: str,
 ) -> str:
     """为精确的一次工具调用生成稳定 SHA-256 指纹。"""
     payload = {
-        "arguments": arguments,
-        "run_id": run_id,
-        "session_id": session_id,
-        "tool_call_id": tool_call_id,
-        "tool_name": tool_name,
-        "workspace_root": workspace_root,
+        "arguments": arguments, "run_id": run_id, "session_id": session_id,
+        "tool_call_id": tool_call_id, "tool_name": tool_name, "workspace_root": workspace_root,
     }
     canonical_json = json.dumps(
-        payload,
-        allow_nan=False,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
+        payload, allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
+class _Model(p.BaseModel):
+    """拒绝交互协议未声明的字段。"""
+    model_config = p.ConfigDict(extra="forbid")
 
-class ToolCallSnapshot(BaseModel):
+class _FrozenModel(_Model):
+    """已确认的调用和生命周期事实。"""
+    model_config = p.ConfigDict(frozen=True)
+
+class ToolCallSnapshot(_Model):
     """触发人工 gate 的精确工具调用身份。"""
-
     tool_call_id: _RequiredText
     tool_name: _RequiredText
     arguments: dict[str, Any]
     workspace_root: _RequiredText
-    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    fingerprint: _Fingerprint
 
-    model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-    @field_validator("arguments")
+    @p.field_validator("arguments")
     @classmethod
     def _validate_arguments(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return _validate_json_safe(value, field_name="arguments")
+        try:
+            json.dumps(value, allow_nan=False, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("arguments 必须是 JSON-safe 数据") from exc
+        return value
 
-
-class PermissionPrompt(BaseModel):
+class PermissionPrompt(_Model):
     """向人展示的一次工具权限确认。"""
-
     kind: Literal[InteractionKind.PERMISSION] = InteractionKind.PERMISSION
     reason: _RequiredText
 
-    model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-
-class QuestionPrompt(BaseModel):
+class QuestionPrompt(_Model):
     """向人展示的一次信息问题。"""
-
     kind: Literal[InteractionKind.QUESTION] = InteractionKind.QUESTION
     question: _RequiredText
-    options: list[str] = Field(default_factory=list)
+    options: list[_RequiredText] = p.Field(default_factory=list)
 
-    model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-    @field_validator("options")
+    @p.field_validator("options")
     @classmethod
     def _validate_options(cls, value: list[str]) -> list[str]:
-        normalized = [_trim_required(option, field_name="option") for option in value]
-        if len(normalized) != len(set(normalized)):
+        if len(value) != len(set(value)):
             raise ValueError("options 不能包含重复项")
-        return normalized
+        return value
 
-
-class PermissionInteractionResponse(BaseModel):
+class PermissionInteractionResponse(_Model):
     """人工对权限请求的单次决定。"""
-
     kind: Literal[InteractionKind.PERMISSION] = InteractionKind.PERMISSION
     decision: Literal["approve", "reject"]
 
-    model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-
-class QuestionInteractionResponse(BaseModel):
+class QuestionInteractionResponse(_Model):
     """人工对问题请求的自由文本回答。"""
-
     kind: Literal[InteractionKind.QUESTION] = InteractionKind.QUESTION
     answer: _RequiredText
 
-    model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-
-HumanInteractionPrompt = Annotated[
-    PermissionPrompt | QuestionPrompt,
-    Field(discriminator="kind"),
-]
+HumanInteractionPrompt = Annotated[PermissionPrompt | QuestionPrompt, p.Field(discriminator="kind")]
 HumanInteractionResponse = Annotated[
-    PermissionInteractionResponse | QuestionInteractionResponse,
-    Field(discriminator="kind"),
+    PermissionInteractionResponse | QuestionInteractionResponse, p.Field(discriminator="kind"),
 ]
 
-
-class ApprovedToolCall(BaseModel):
+class ApprovedToolCall(_FrozenModel):
     """人工批准后返回给 lifecycle owner 的纯工具调用投影。"""
-
     interaction_id: _RequiredText
     tool_call_id: _RequiredText
     tool_name: _RequiredText
-    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    fingerprint: _Fingerprint
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class SubagentProxyOrigin(BaseModel):
+class SubagentProxyOrigin(_FrozenModel):
     """Parent proxy 所对应的 exact child interaction 与期限归属。"""
-
     child_run_id: _RequiredText
     child_interaction_id: _RequiredText
     agent_selector: _RequiredText
     expiry_owner: SubagentExpiryOwner | None = None
 
-    model_config = ConfigDict(extra="forbid", frozen=True, use_enum_values=False)
-
-
-class HumanInteractionRequest(BaseModel):
+class HumanInteractionRequest(_Model):
     """所有人工 gate 共用的工具调用与提示信封。"""
-
     tool_call: ToolCallSnapshot
     prompt: HumanInteractionPrompt
     subagent_origin: SubagentProxyOrigin | None = None
 
-    model_config = ConfigDict(extra="forbid", use_enum_values=False)
-
-
-class HumanInteraction(BaseModel):
+class HumanInteraction(_FrozenModel):
     """持久化的一次人工 gate 与 response/close 状态。"""
-
-    interaction_id: _RequiredText = Field(default_factory=_new_interaction_id)
+    interaction_id: _RequiredText = p.Field(default_factory=lambda: f"int_{uuid.uuid4().hex}")
     session_id: _RequiredText
     run_id: _RequiredText
-    step_index: int = Field(ge=0)
+    step_index: int = p.Field(ge=0)
     tool_call_id: _RequiredText
     status: InteractionStatus = InteractionStatus.PENDING
     request: HumanInteractionRequest
     response: HumanInteractionResponse | None = None
-    version: int = Field(default=1, ge=1)
-    created_at: datetime = Field(default_factory=_now)
-    expires_at: datetime | None = None
-    resolved_at: datetime | None = None
-    closed_at: datetime | None = None
+    version: int = p.Field(default=1, ge=1)
+    created_at: _AwareUTC = p.Field(default_factory=lambda: datetime.now(UTC))
+    expires_at: _AwareUTC | None = None
+    resolved_at: _AwareUTC | None = None
+    closed_at: _AwareUTC | None = None
     close_reason: _RequiredText | None = None
 
-    model_config = ConfigDict(extra="forbid", frozen=True, use_enum_values=False)
-
-    @field_validator("created_at", "expires_at", "resolved_at", "closed_at")
-    @classmethod
-    def _validate_target_times(
-        cls, value: datetime | None, info: ValidationInfo
-    ) -> datetime | None:
-        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
-            raise ValueError(f"{info.field_name} 必须包含时区")
-        return value
-
-    @model_validator(mode="after")
+    @p.model_validator(mode="after")
     def _validate_lifecycle(self) -> HumanInteraction:
         if self.tool_call_id != self.request.tool_call.tool_call_id:
             raise ValueError("interaction tool_call_id 必须匹配 request subject")
@@ -252,20 +165,3 @@ class HumanInteraction(BaseModel):
         elif self.closed_at is not None or self.close_reason is not None:
             raise ValueError("非 closed interaction 不能包含关闭事实")
         return self
-
-
-__all__ = [
-    "ApprovedToolCall",
-    "HumanInteraction",
-    "HumanInteractionPrompt",
-    "HumanInteractionRequest",
-    "HumanInteractionResponse",
-    "InteractionKind",
-    "InteractionStatus",
-    "PermissionPrompt",
-    "PermissionInteractionResponse",
-    "QuestionPrompt",
-    "QuestionInteractionResponse",
-    "ToolCallSnapshot",
-    "make_call_fingerprint",
-]

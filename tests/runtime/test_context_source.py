@@ -143,8 +143,6 @@ async def test_ordinary_collect_failure_is_context_error(
     assert result.outcome is RuntimeActivationOutcome.FAILED
     assert result.error.source == "context" and "host unavailable" in result.error.message
     assert not provider.requests
-    assert sink.preparations[0].phase == "failed"
-    assert sink.preparations[0].error == result.error
 
 
 @pytest.mark.asyncio
@@ -213,7 +211,6 @@ async def test_collect_task_cancellation_propagates_without_context_error(tmp_pa
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not provider.requests
-    assert sink.preparations[0].phase == "cancelled"
 
 
 @pytest.mark.asyncio

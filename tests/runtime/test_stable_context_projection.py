@@ -8,7 +8,7 @@ from iris.agents import ContextPolicyConfig
 from iris.lifecycle import SessionToolResultProjection
 from iris.message import LLMRequest, Msg
 from iris.runtime._context_projection import ContextProjectionResult, project_context_request
-from iris.runtime._request_measurement import measure_request
+from iris.runtime.compaction import measure_request
 
 from .test_context_projection import _batch
 

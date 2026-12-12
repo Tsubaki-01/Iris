@@ -17,10 +17,7 @@ from typing import Protocol
 from ..goal.models import GoalChanged
 from ..lifecycle import RunErrorInfo, RunEvent
 from ..lifecycle.history import RunLineage
-from ..observability.facts import SourceAdopted
 from ..runtime import RuntimeEventSink, RuntimeStreamEvent
-from ..runtime.diagnostics import ContextPreparation
-from .configuration import ConfigurationApplied
 from .control import SessionControlSnapshot
 from .maintenance_models import MaintenanceChanged
 from .session_manager import SubmissionEvent
@@ -72,9 +69,6 @@ type UnscopedLiveFact = (
     | GoalChanged
     | SessionControlChanged
     | SubagentLinked
-    | ContextPreparation
-    | ConfigurationApplied
-    | SourceAdopted
     | MaintenanceChanged
 )
 
@@ -107,7 +101,7 @@ class _RuntimeLiveSink(RuntimeEventSink):
     def __init__(self, publish: Callable[[LiveFact], None]) -> None:
         self._publish = publish
 
-    def emit(self, event: RuntimeStreamEvent | ContextPreparation) -> None:
+    def emit(self, event: RuntimeStreamEvent) -> None:
         """把 runtime live event 原样发布。"""
         self._publish(event)
 

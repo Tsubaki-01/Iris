@@ -14,7 +14,7 @@ from iris.lifecycle import SessionContextWindow
 from iris.memory import MemoryOverviewDocument, MemoryService, SQLiteMemoryStore
 from iris.message import LLMRequest, LLMResponse, Msg
 from iris.prompts import PromptSource
-from iris.runtime._request_measurement import MeasuredRequest, measure_request
+from iris.runtime.compaction import MeasuredRequest, measure_request
 from iris.runtime.memory_context import load_context_windows, select_context_window
 
 

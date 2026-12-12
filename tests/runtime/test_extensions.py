@@ -11,8 +11,7 @@ from iris.exceptions import IrisConfigError
 from iris.hooks import HookEvent, HookRegistration, ToolBeforeEvent
 from iris.hooks._dispatch_types import CommandHookRegistration
 from iris.hooks.command import CommandHookAdapter
-from iris.runtime._assembly import resolve_runtime_boundary
-from iris.runtime._extensions import build_extensions
+from iris.runtime._assembly import build_extensions, resolve_runtime_boundary
 from iris.tools import ToolCall, ToolMiddleware, ToolNext, ToolResult
 
 

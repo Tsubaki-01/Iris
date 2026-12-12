@@ -11,8 +11,7 @@ from iris.lifecycle import SessionContextWindow
 from iris.message import LLMRequest, Msg
 from iris.prompts import PromptSnapshot
 from iris.runtime._compaction_summary import next_summary_batch, serialize_history
-from iris.runtime._request_measurement import MeasuredRequest, measure_request
-from iris.runtime.compaction import select_compaction_end
+from iris.runtime.compaction import MeasuredRequest, measure_request, select_compaction_end
 from iris.runtime.memory_context import select_context_window
 
 from .test_compaction_summary import _estimate, _main_request

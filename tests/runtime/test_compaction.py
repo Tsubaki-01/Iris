@@ -20,8 +20,9 @@ from iris.message import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from iris.runtime._request_measurement import MeasuredRequest, measure_request
 from iris.runtime.compaction import (
+    MeasuredRequest,
+    measure_request,
     project_history,
     select_compaction_end,
 )

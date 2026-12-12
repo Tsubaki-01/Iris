@@ -34,7 +34,7 @@ from iris.message import (
     ToolUseBlock,
 )
 from iris.runtime import RuntimeActivationOutcome
-from iris.runtime._tool_context import select_tool_context
+from iris.runtime.assembler import select_tool_context
 from iris.store import InMemoryLifecycleStore
 from iris.tools import ToolRegistry, ToolResult
 from iris.tools.context_access import ContextReadTool

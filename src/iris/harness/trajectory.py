@@ -115,20 +115,19 @@ def collect_trajectory(runner: AgentRunner, session_id: str) -> dict[str, Any]:
             if cursor is None:
                 break
 
-    configuration = runner.describe_configuration()
+    environment = runner.runtime.environment
     return {
         "schema_version": 1,
         "root_session_id": session_id,
         "root_run_ids": [run.run_id for run in root_runs],
         "configuration": {
-            "snapshot_id": configuration.configuration_snapshot_id,
-            "agent_name": configuration.agent_config.name,
-            "model": configuration.agent_config.model.model_dump(
+            "agent_name": environment.agent_config.name,
+            "model": environment.agent_config.model.model_dump(
                 mode="json", exclude={"metadata", "provider_options"}
             ),
-            "context_policy": configuration.agent_config.context_policy.model_dump(mode="json"),
-            "compaction": configuration.agent_config.compaction.model_dump(mode="json"),
-            "workspace": str(configuration.workspace_root),
+            "context_policy": environment.agent_config.context_policy.model_dump(mode="json"),
+            "compaction": environment.agent_config.compaction.model_dump(mode="json"),
+            "workspace": str(environment.workspace_root),
         },
         "sessions": sessions,
         "runs": runs,

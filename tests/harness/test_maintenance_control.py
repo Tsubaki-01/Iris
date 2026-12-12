@@ -9,7 +9,6 @@ from filelock import FileLock
 from iris.harness import MaintenanceChanged, MaintenanceCoordinator, MemoryMaintenanceBinding
 from iris.memory import MemoryObserveInput
 from iris.message import LLMRequest, LLMResponse
-from iris.observability.facts import SourceAdopted
 from iris.store import InMemoryLifecycleStore
 from iris.streaming.projection import project_live_fact
 
@@ -63,9 +62,6 @@ async def test_manual_memory_requests_wait_for_foreground_and_share_one_cycle(
     assert coordinator.snapshot().revision > waiting.revision
     assert coordinator.snapshot().resources[0].pending_request_id is None
     assert publisher.facts
-    adoptions = [fact for fact in publisher.facts if isinstance(fact, SourceAdopted)]
-    assert adoptions and all(fact.maintenance_cycle_id == a.cycle_id for fact in adoptions)
-    assert all(fact.run_id is None for fact in adoptions)
     changed = next(fact for fact in publisher.facts if isinstance(fact, MaintenanceChanged))
     projected = project_live_fact(changed)
     assert len(projected) == 1 and projected[0].scope == "resource"

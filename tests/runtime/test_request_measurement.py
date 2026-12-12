@@ -14,7 +14,7 @@ from iris.memory import MemoryService, SQLiteMemoryStore
 from iris.message import LLMRequest, Msg
 from iris.runtime import RuntimeActivationOutcome
 from iris.runtime._context_projection import project_context_request
-from iris.runtime._request_measurement import measure_request
+from iris.runtime.compaction import measure_request
 from tests.runtime.test_compaction_execution import _runtime, _ThresholdProvider
 from tests.runtime.test_context_projection_execution import CountingProvider
 from tests.runtime.test_context_source import Source

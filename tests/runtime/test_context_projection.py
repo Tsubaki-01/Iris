@@ -21,8 +21,7 @@ from iris.message import (
     ToolUseBlock,
 )
 from iris.runtime._context_projection import project_context_request, replay_context_request
-from iris.runtime._request_measurement import measure_request
-from iris.runtime.compaction import project_history
+from iris.runtime.compaction import measure_request, project_history
 from iris.tools import ExecCommandTool, RunPythonTool
 
 

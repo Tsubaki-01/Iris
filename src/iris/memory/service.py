@@ -11,7 +11,6 @@ from time import perf_counter
 from typing import Any, Concatenate
 
 from ..exceptions import IrisMemoryError
-from ..observability.facts import record_source_adoption
 from ..observability.provider import observe_provider
 from ..observability.service import Observability
 from ..prompts import PromptSnapshot, PromptSource
@@ -121,27 +120,22 @@ class MemoryService:
         return replace(state, overview_revision=overview[0] if overview is not None else None)
     ageneration_state = _offload(generation_state)
 
-    async def _adopt_prompts(self, boundary: str) -> PromptSnapshot:
-        """在实际采用时固定一次提示快照并记录其来源。"""
-        prompts = await self.run_async_io(lambda: snapshot_memory_prompts(self.prompt_source))
-        record_source_adoption(
-            owner_kind="memory", source_kind="prompt_snapshot", boundary=boundary,
-            documents=prompts.source_documents(),
-        )
-        return prompts
+    async def _snapshot_prompts(self) -> PromptSnapshot:
+        """固定本次操作使用的提示快照。"""
+        return await self.run_async_io(lambda: snapshot_memory_prompts(self.prompt_source))
 
     async def flush(
         self, namespace: str, *, scope: gen.MemoryMaintenanceScope | None = None
     ) -> gen.GenerationResult:
         """从已捕获经历提炼一批观察；正式知识在 dreaming 后才可读取。"""
-        prompts = await self._adopt_prompts("memory_flush")
+        prompts = await self._snapshot_prompts()
         return await flush(self, namespace, prompt_snapshot=prompts, scope=scope)
 
     async def dream(
         self, namespace: str, *, scope: gen.MemoryMaintenanceScope | None = None,
     ) -> gen.GenerationResult:
         """将一批观察原子整理到正式知识，不隐式执行 flush。"""
-        prompts = await self._adopt_prompts("memory_dream")
+        prompts = await self._snapshot_prompts()
         return await dream(self, namespace, prompt_snapshot=prompts, scope=scope)
 
     def _observe_generation_result(self, result: gen.GenerationResult) -> gen.GenerationResult:
@@ -157,7 +151,7 @@ class MemoryService:
         """执行一轮有界维护，返回真实阶段与当前范围的剩余积压。"""
         results: list[gen.GenerationResult] = []
         state = await self.ageneration_state(namespace, scope=scope)
-        prompts = await self._adopt_prompts("memory_cycle")
+        prompts = await self._snapshot_prompts()
         token = _cycle_failures.set(results)
         try:
             if state.pending_episodes and not state.pending_observations:
@@ -287,7 +281,7 @@ class MemoryService:
 
     async def refresh_overview(self, namespace: str) -> m.MemoryOverviewGenerationResult:
         """显式生成和发布概览，保留旧完整产物及实际模型用量。"""
-        prompts = await self._adopt_prompts("memory_overview")
+        prompts = await self._snapshot_prompts()
         overview, _ = await self._refresh_overview(namespace, prompts)
         return overview
 

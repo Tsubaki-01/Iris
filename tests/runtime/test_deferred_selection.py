@@ -6,7 +6,7 @@ from fakes import history_snapshot
 from iris.exceptions import IrisConfigError
 from iris.lifecycle import SessionToolDiscovery
 from iris.message import Msg, ToolUseBlock
-from iris.runtime._tool_context import select_tool_context
+from iris.runtime.assembler import select_tool_context
 from iris.tools import CallableTool, ToolRegistry
 
 

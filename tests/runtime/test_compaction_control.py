@@ -20,7 +20,6 @@ from iris.message import LLMRequest, LLMResponse, Msg, TextBlock, ToolUseBlock
 from iris.prompts import PromptSource
 from iris.runtime import (
     AgentRuntime,
-    ContextPreparation,
     RuntimeActivationInput,
     RuntimeActivationOutcome,
     RuntimeStreamEvent,
@@ -182,31 +181,18 @@ async def test_terminal_provider_failure_keeps_previous_projection(
 
 
 @pytest.mark.asyncio
-async def test_failed_later_batch_only_reports_successful_fragment(tmp_path: Path) -> None:
-    """后续批次失败时，候选记录只描述真正消费过的序列化片段。"""
+async def test_failed_later_batch_discards_partial_summary(tmp_path: Path) -> None:
+    """后续批次失败时，已生成的局部摘要不能进入历史。"""
     provider = _Provider([_response("A"), IrisAuthenticationError("失败")])
     runtime, activation, commits, cancellation = _case(tmp_path, provider, history_chars=16000)
-    preparations: list[ContextPreparation] = []
-
-    class Sink:
-        def emit(self, event: RuntimeStreamEvent | ContextPreparation) -> None:
-            if isinstance(event, ContextPreparation):
-                preparations.append(event)
-
     result = await runtime.execute(
-        activation, commits=commits, cancellation=cancellation, stream_sink=Sink()
+        activation, commits=commits, cancellation=cancellation
     )
     assert result.outcome is RuntimeActivationOutcome.FAILED
-    stages = [stage for stage in preparations[0].stages if stage.kind == "summary"]
-    assert len(stages) == 1 and stages[0].outcome == "candidate"
     fragment = re.search(
         r"text_coverage=partial \[0,(\d+)\)/16000", provider.summaries[0].messages[-1].text
     )
     assert fragment is not None
-    decision = stages[0].decisions[0]
-    assert decision.subject_kind == "summary_batch"
-    assert decision.subject_ref == f"records:0:0..0:{fragment[1]}"
-    assert decision.related_ref == "messages:0:1"
     assert not commits.compaction_commits
 
 
@@ -326,14 +312,10 @@ async def test_response_cannot_commit_projection_after_control_stop(
 
     provider.on_summary = stop
     events: list[RuntimeStreamEvent] = []
-    preparations: list[ContextPreparation] = []
 
     class Sink:
-        def emit(self, event: RuntimeStreamEvent | ContextPreparation) -> None:
-            if isinstance(event, ContextPreparation):
-                preparations.append(event)
-            else:
-                events.append(event)
+        def emit(self, event: RuntimeStreamEvent) -> None:
+            events.append(event)
 
     result = await runtime.execute(
         activation, commits=commits, cancellation=cancellation, stream_sink=Sink()
@@ -344,7 +326,6 @@ async def test_response_cannot_commit_projection_after_control_stop(
         else RuntimeActivationOutcome.DEADLINE_EXCEEDED
     )
     assert result.outcome == expected
-    assert preparations[0].phase == "cancelled"
     assert len(commits.compaction_usages) == 1
     assert not commits.compaction_commits
     assert not provider.main

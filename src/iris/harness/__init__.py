@@ -17,7 +17,6 @@ from ..lifecycle import (
     RunUsage,
 )
 from ._subagent import ChildProviderFactory
-from .configuration import ConfigurationApplied, EffectiveConfiguration
 from .control import PendingSubmission, RestoreReceipt, SessionControlSnapshot
 from .evolution import build_project_evolution_binding
 from .maintenance import MaintenanceCoordinator, MemoryMaintenanceBinding, ProjectEvolutionBinding
@@ -39,8 +38,6 @@ from .trajectory import collect_trajectory, write_trajectory
 __all__ = [
     "collect_trajectory",
     "write_trajectory",
-    "ConfigurationApplied",
-    "EffectiveConfiguration",
     "EnvironmentSnapshotManifest",
     "GoalChanged",
     "GoalControlResult",

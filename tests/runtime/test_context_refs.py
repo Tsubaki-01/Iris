@@ -8,7 +8,7 @@ from fakes import history_snapshot
 from iris.lifecycle import SessionCompaction
 from iris.message import ImageBlock, ImageFileRef, Msg, TextBlock, ToolResultBlock, ToolUseBlock
 from iris.runtime._compaction_summary import serialize_history
-from iris.runtime._context_refs import with_context_refs
+from iris.runtime._context_projection import with_context_refs
 from iris.runtime.compaction import project_history
 
 

@@ -5,7 +5,7 @@ from iris.context import ContextContribution, ContextSnapshot
 from iris.context.source import render_context_snapshot
 from iris.message import LLMRequest, Msg
 from iris.runtime._context_projection import project_context_request
-from iris.runtime._request_measurement import measure_request
+from iris.runtime.compaction import measure_request
 from tests.runtime.test_context_projection import _batch, _estimate
 
 

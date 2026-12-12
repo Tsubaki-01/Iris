@@ -1,6 +1,5 @@
 """Iris runtime 公共导出。"""
 
-from ._prompts import compaction_prompt_descriptions
 from .assembler import RuntimeMessageAssembler
 from .commit import (
     CommitPortToolEffectGuard,
@@ -16,7 +15,7 @@ from .commit import (
     RuntimeToolResultCommit,
     ToolCallClaim,
 )
-from .diagnostics import ContextDecision, ContextPreparation, ContextStage
+from .compaction import compaction_prompt_descriptions
 from .environment import RuntimeEnvironment
 from .factory import RuntimeFactory
 from .models import (
@@ -25,41 +24,20 @@ from .models import (
     RuntimeActivationResult,
     RuntimeApprovedToolCall,
     RuntimeCursor,
+    RuntimeSteeringPort,
+    SteeringInput,
 )
 from .runtime import AgentRuntime
-from .steering import RuntimeSteeringPort, SteeringInput
 from .streaming import RuntimeEventSink, RuntimeStreamEvent
 from .tool_bridge import ToolBridge
 
 __all__ = [
-    "ContextDecision",
-    "ContextPreparation",
-    "ContextStage",
-    "compaction_prompt_descriptions",
-    "AgentRuntime",
-    "CommitPortToolEffectGuard",
-    "ModelStepReservation",
-    "RuntimeActivationInput",
-    "RuntimeActivationOutcome",
-    "RuntimeActivationResult",
-    "RuntimeApprovedToolCall",
-    "RuntimeCommitPort",
-    "RuntimeCompactionCommit",
-    "RuntimeContextProjectionCommit",
-    "RuntimeCursor",
-    "RuntimeFactory",
-    "RuntimeEnvironment",
-    "RuntimeEventSink",
-    "RuntimeModelStepCommit",
-    "RuntimeRunInputCommit",
-    "RuntimeStreamEvent",
-    "RuntimeSteeringPort",
-    "RuntimeMessageAssembler",
-    "RuntimeSuspension",
-    "RuntimeSuspensionResult",
-    "RuntimeToolCall",
-    "RuntimeToolResultCommit",
-    "ToolCallClaim",
-    "ToolBridge",
-    "SteeringInput",
+    "compaction_prompt_descriptions", "AgentRuntime", "CommitPortToolEffectGuard",
+    "ModelStepReservation", "RuntimeActivationInput", "RuntimeActivationOutcome",
+    "RuntimeActivationResult", "RuntimeApprovedToolCall", "RuntimeCommitPort",
+    "RuntimeCompactionCommit", "RuntimeContextProjectionCommit", "RuntimeCursor", "RuntimeFactory",
+    "RuntimeEnvironment", "RuntimeEventSink", "RuntimeModelStepCommit", "RuntimeRunInputCommit",
+    "RuntimeStreamEvent", "RuntimeSteeringPort", "RuntimeMessageAssembler", "RuntimeSuspension",
+    "RuntimeSuspensionResult", "RuntimeToolCall", "RuntimeToolResultCommit", "ToolCallClaim",
+    "ToolBridge", "SteeringInput",
 ]
