@@ -304,7 +304,6 @@ async def test_subagent_live_plane_preserves_parent_and_child_identity(
                 response=QuestionInteractionResponse(answer="Continue"),
             )
     assert result.run.stop_reason == RunStopReason.COMPLETED, result.error
-    from iris.harness.configuration import ConfigurationApplied
     from iris.harness.streaming import LineagedLiveFact, SubagentLinked
 
     children = [fact for fact in publisher.facts if isinstance(fact, LineagedLiveFact)]
@@ -319,10 +318,6 @@ async def test_subagent_live_plane_preserves_parent_and_child_identity(
         link = runner.store.load_subagent_link("parent", "delegate")
         assert all(fact.lineage.child_run_id == link.child_run_id for fact in children)
         assert all(fact.lineage.root_run_id == "parent" for fact in children)
-        configurations = [
-            fact.fact for fact in children if isinstance(fact.fact, ConfigurationApplied)
-        ]
-        assert configurations and configurations[0].configuration.agent_config.name == "researcher"
     starts = [
         fact
         for fact in publisher.facts

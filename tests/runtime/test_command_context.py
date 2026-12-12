@@ -11,7 +11,7 @@ from iris.exceptions import IrisContextError
 from iris.lifecycle import RuntimeExecutionOptions, SessionContextWindow
 from iris.memory import MemoryService
 from iris.message import Msg, Role
-from iris.runtime._tool_context import ToolContextSelection
+from iris.runtime.assembler import ToolContextSelection
 
 from .test_execute import _runtime
 

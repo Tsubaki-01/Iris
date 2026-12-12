@@ -1,32 +1,26 @@
-"""Runtime 专属数据模型。
-
-本模块只定义 activation inner engine 的输入、cursor 与结果模型。
-"""
+"""Runtime 专属数据模型。"""
 
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ..command.models import CommandStopReceipt
 from ..exceptions import IrisCommandCleanupError
-from ..hitl import HumanInteraction
+from ..hitl import ApprovedToolCall, HumanInteraction
 from ..lifecycle.models import RunErrorInfo, RuntimeExecutionOptions, TokenUsage
-from ..message import DataBlock, Msg, ToolUseBlock
+from ..message import DataBlock, Msg, Role, ToolUseBlock
 from ..tools import ToolResult
 
 
 class _FrozenRuntimeModel(BaseModel):
-    """Phase 2 runtime facts 的不可变模型基类。"""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, use_enum_values=False)
-
+    """不可变运行事实。"""
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 class RuntimeActivationOutcome(StrEnum):
     """一次 activation inner engine 的结束事实。"""
-
     COMPLETED = "completed"
     SUSPENDED = "suspended"
     BUDGET_EXHAUSTED = "budget_exhausted"
@@ -35,20 +29,10 @@ class RuntimeActivationOutcome(StrEnum):
     FAILED = "failed"
     OUTCOME_UNKNOWN = "outcome_unknown"
 
-
-def _validate_text(value: str, info: ValidationInfo) -> str:
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError(f"{info.field_name} 不能为空")
-    return normalized
-
-
-_RequiredText = Annotated[str, AfterValidator(_validate_text)]
-
+_RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 class RuntimeCursor(_FrozenRuntimeModel):
     """可持久化的 inner engine 精确位置。"""
-
     position: Literal["before_input", "before_model", "tool_batch", "outcome_ready"]
     step_index: int = Field(ge=0)
     visible_tool_names: tuple[str, ...]
@@ -58,7 +42,6 @@ class RuntimeCursor(_FrozenRuntimeModel):
     tool_results: tuple[ToolResult, ...] = ()
     assistant_message: Msg | None = None
     read_state: dict[str, Any] | None = None
-
     @model_validator(mode="after")
     def _validate_position(self) -> RuntimeCursor:
         if self.position != "tool_batch" and self.visible_tool_names:
@@ -70,46 +53,29 @@ class RuntimeCursor(_FrozenRuntimeModel):
             raise ValueError("next_tool_index 不能超过 tool batch 长度")
         if len(self.tool_results) != self.next_tool_index:
             raise ValueError("tool_results 必须精确覆盖已提交调用前缀")
-        committed_calls = self.tool_calls[: self.next_tool_index]
-        for call, result in zip(committed_calls, self.tool_results, strict=True):
+        for i, result in enumerate(self.tool_results):
+            call = self.tool_calls[i]
             if result.tool_use_id != call.id or result.tool_name != call.name:
                 raise ValueError("tool result identity 与已提交调用前缀不匹配")
 
         if self.position in {"before_input", "before_model"}:
-            if (
-                self.next_tool_index != 0
-                or self.tool_calls
-                or self.tool_results
-                or self.assistant_message is not None
-            ):
+            if self.tool_calls or self.assistant_message is not None:
                 raise ValueError("输入或模型准备阶段不能包含 model/tool 结果")
             if self.position == "before_input" and self.step_index != 0:
                 raise ValueError("before_input cursor 必须处于 step 0")
-        elif self.position == "tool_batch":
-            if self.assistant_message is None or not self.tool_calls:
-                raise ValueError("tool_batch cursor 必须包含 assistant message 和 tool calls")
-            if self.next_tool_index >= len(self.tool_calls):
-                raise ValueError("tool_batch cursor 必须保留至少一个未提交调用")
-        else:
-            if self.assistant_message is None:
-                raise ValueError("outcome_ready cursor 必须包含 assistant message")
-            if self.next_tool_index != len(self.tool_calls):
-                raise ValueError("outcome_ready cursor 不能包含未提交工具调用")
+        elif self.assistant_message is None:
+            raise ValueError(f"{self.position} cursor 必须包含 assistant message")
+        elif self.position == "tool_batch" and self.next_tool_index == len(self.tool_calls):
+            raise ValueError("tool_batch cursor 必须保留至少一个未提交调用")
+        elif self.position == "outcome_ready" and self.next_tool_index != len(self.tool_calls):
+            raise ValueError("outcome_ready cursor 不能包含未提交工具调用")
         return self
 
-
-class RuntimeApprovedToolCall(_FrozenRuntimeModel):
-    """Lifecycle owner 提供给 engine 的精确权限批准投影。"""
-
-    interaction_id: _RequiredText
-    tool_call_id: _RequiredText
-    tool_name: _RequiredText
-    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-
+class RuntimeApprovedToolCall(ApprovedToolCall):
+    """生命周期层交给引擎的单次权限批准。"""
 
 class RuntimeActivationInput(_FrozenRuntimeModel):
     """一次 start、resume 或 recover activation 的 engine 输入。"""
-
     run_id: _RequiredText
     activation_id: _RequiredText
     session_id: _RequiredText
@@ -119,24 +85,17 @@ class RuntimeActivationInput(_FrozenRuntimeModel):
     cursor: RuntimeCursor
     options: RuntimeExecutionOptions
     interaction_projection: ToolResult | RuntimeApprovedToolCall | None = None
-
     @model_validator(mode="after")
     def _validate_activation_shape(self) -> RuntimeActivationInput:
-        if self.kind == "start":
-            if self.cursor.position != "before_input":
-                raise ValueError("start activation 必须从 before_input 开始")
-            if self.interaction_projection is not None:
-                raise ValueError("start activation 不能携带 interaction projection")
+        if self.kind == "start" and self.cursor.position != "before_input":
+            raise ValueError("start activation 必须从 before_input 开始")
         if self.interaction_projection is not None and self.cursor.position != "tool_batch":
             raise ValueError("interaction projection 必须绑定 tool_batch cursor")
         return self
 
-
 class RuntimeActivationResult(_FrozenRuntimeModel):
     """Inner engine 返回给 lifecycle owner 的 activation 事实。"""
-
     model_config = ConfigDict(arbitrary_types_allowed=True)
-
     outcome: RuntimeActivationOutcome
     cursor: RuntimeCursor
     assistant_message: Msg | None = None
@@ -146,30 +105,35 @@ class RuntimeActivationResult(_FrozenRuntimeModel):
     stop_receipt: CommandStopReceipt | None = Field(default=None, exclude=True)
     stop_call_id: str | None = Field(default=None, exclude=True)
     cleanup_error: IrisCommandCleanupError | None = Field(default=None, exclude=True)
-
     @model_validator(mode="after")
     def _validate_outcome(self) -> RuntimeActivationResult:
         is_suspended = self.outcome is RuntimeActivationOutcome.SUSPENDED
         if is_suspended != (self.suspension is not None):
             raise ValueError("suspended outcome 必须且只能包含 suspension")
-        if (
-            self.outcome
-            in {
-                RuntimeActivationOutcome.FAILED,
-                RuntimeActivationOutcome.OUTCOME_UNKNOWN,
-            }
-            and self.error is None
-        ):
+        failures = {RuntimeActivationOutcome.FAILED, RuntimeActivationOutcome.OUTCOME_UNKNOWN}
+        if self.outcome in failures and self.error is None:
             raise ValueError("failed/outcome_unknown 必须包含结构化错误")
         if self.outcome is RuntimeActivationOutcome.COMPLETED and self.error is not None:
             raise ValueError("completed outcome 不能包含错误")
         return self
 
+class SteeringInput(_FrozenRuntimeModel):
+    """一条等待与既有 runtime commit 原子提交的 user message。"""
+    submission_id: _RequiredText
+    message: Msg
+    @model_validator(mode="after")
+    def _validate_message(self) -> SteeringInput:
+        if self.message.role is not Role.USER:
+            raise ValueError("steering input 必须包含 user message")
+        return self
 
-__all__ = [
-    "RuntimeActivationInput",
-    "RuntimeActivationOutcome",
-    "RuntimeActivationResult",
-    "RuntimeApprovedToolCall",
-    "RuntimeCursor",
-]
+class RuntimeSteeringPort(Protocol):
+    """在当前激活的提交边界提供至多一条临时输入。"""
+    async def claim(self, run_id: str, activation_id: str) -> SteeringInput | None:
+        """领取一条发往当前激活的输入。"""
+
+    def acknowledge(self, submission_id: str) -> None:
+        """确认对应 input 已随 durable commit 成功投递。"""
+
+    def fail(self, submission_id: str, reason: str) -> None:
+        """确认对应 input 未进入 durable history。"""

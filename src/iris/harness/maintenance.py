@@ -36,7 +36,6 @@ from ..memory.generation_models import (
     MemoryMaintenanceScope,
     MemorySource,
 )
-from ..observability.facts import bind_fact_scope
 from ..observability.service import Observability
 from ..utils.generation_worker import GenerationWorker, generation_worker
 from .maintenance_models import (
@@ -591,11 +590,6 @@ class MaintenanceCoordinator:
         attributes["iris.maintenance.cycle_id"] = cast(str, resource.cycle_id)
         attributes["iris.resource.ref"] = resource.resource_ref
         with (
-            bind_fact_scope(
-                self._publish,
-                maintenance_cycle_id=resource.cycle_id,
-                resource_ref=resource.resource_ref,
-            ),
             observation.detached(),
             observation.bind(attributes),
             observation.scope("iris.maintenance.cycle") as span,

@@ -56,7 +56,7 @@ async def test_restores_saved_point_while_recover_uses_current_store(
     assert file.read_text() == "saved"
     assert restored.store.source_id == saved.source_id
     assert restored.get_result(first.run.run_id) == first
-    assert restored.describe_configuration().workspace_root == saved.workspace_root
+    assert restored.runtime.environment.workspace_root == saved.workspace_root
     await restored.start(AgentRunRequest(input="next", session_id="s", run_id="next"))
     frozen = SQLiteStore(directory / str(saved.snapshot_id) / "lifecycle.sqlite")
     assert frozen.load_run("next") is None

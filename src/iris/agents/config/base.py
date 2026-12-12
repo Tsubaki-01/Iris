@@ -11,7 +11,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    PrivateAttr,
     StringConstraints,
     ValidationError,
     field_validator,
@@ -30,7 +29,6 @@ from ...providers import ModelRoute, parse_model_route
 from ...speech.config import SpeechConfig
 from ...todo.config import TodoConfig
 from ...tools.builtin.web import WebProvider
-from ...utils.sources import SourceDocument
 from ._paths import AgentPath
 from .compaction import CompactionConfig
 from .context_policy import ContextPolicyConfig
@@ -252,7 +250,6 @@ class AgentConfig(BaseModel):
         session (SessionConfig): 会话配置。
     """
 
-    _source_documents: tuple[SourceDocument, ...] = PrivateAttr(default=())
 
     name: str
     model: ModelConfig
@@ -370,9 +367,7 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     if not isinstance(raw_config, dict):
         raise IrisConfigError("Agent 配置顶层必须是对象", path=str(config_path))
 
-    config = parse_agent_config(raw_config, config_path=config_path)
-    config._source_documents = (SourceDocument("agent", str(config_path.resolve()), config_text),)
-    return config
+    return parse_agent_config(raw_config, config_path=config_path)
 
 
 def parse_agent_config(raw_config: dict[str, Any], *, config_path: Path) -> AgentConfig:

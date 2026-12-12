@@ -23,7 +23,6 @@ from .models import (
 if TYPE_CHECKING:
     from .service import HumanInteractionService
 
-
 def __getattr__(name: str) -> object:
     """延迟加载 stateless service，保持 lifecycle contract import 无环。"""
     if name != "HumanInteractionService":
@@ -33,22 +32,10 @@ def __getattr__(name: str) -> object:
     globals()[name] = HumanInteractionService
     return HumanInteractionService
 
-
 __all__ = [
-    "ApprovedToolCall",
-    "HumanInteraction",
-    "HumanInteractionPrompt",
-    "HumanInteractionRequest",
-    "HumanInteractionResponse",
-    "HumanInteractionService",
-    "InteractionKind",
-    "InteractionStatus",
-    "PermissionPrompt",
-    "PermissionInteractionResponse",
-    "QuestionPrompt",
-    "QuestionInteractionResponse",
-    "SubagentExpiryOwner",
-    "SubagentProxyOrigin",
-    "ToolCallSnapshot",
-    "make_call_fingerprint",
+    "ApprovedToolCall", "HumanInteraction", "HumanInteractionPrompt", "HumanInteractionRequest",
+    "HumanInteractionResponse", "HumanInteractionService", "InteractionKind", "InteractionStatus",
+    "PermissionPrompt", "PermissionInteractionResponse", "QuestionPrompt",
+    "QuestionInteractionResponse", "SubagentExpiryOwner", "SubagentProxyOrigin",
+    "ToolCallSnapshot", "make_call_fingerprint",
 ]

@@ -1269,7 +1269,7 @@ async def test_sqlite_restart_uses_new_epoch_and_per_run_durable_sync(
             )
         }
         dump = "\n".join(connection.iterdump())
-    assert identity == [("agent_lifecycle", 12)]
+    assert identity == [("agent_lifecycle", 13)]
     expected_tables = {
         "goals",
         "goal_runs",

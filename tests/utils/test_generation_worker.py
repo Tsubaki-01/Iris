@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from iris.memory import MemoryIOExecutionMode, MemoryService, SQLiteMemoryStore
+from iris.memory import MemoryService, SQLiteMemoryStore
 from iris.utils.generation_worker import GenerationWorker
 
 
@@ -58,7 +58,6 @@ async def test_background_worker_does_not_use_saturated_default_executor(tmp_pat
     release = threading.Event()
     service = MemoryService(
         SQLiteMemoryStore(tmp_path / "memory.db"),
-        io_execution_mode=MemoryIOExecutionMode.THREAD,
     )
     worker = GenerationWorker(on_idle=lambda: None)
 
@@ -87,7 +86,6 @@ async def test_cancelled_background_read_delays_next_cycle_but_not_foreground_io
     """旧同步读取仍运行时不排新维护；前台 IO 和关闭保持各自生命周期。"""
     service = MemoryService(
         SQLiteMemoryStore(tmp_path / "memory.db"),
-        io_execution_mode=MemoryIOExecutionMode.THREAD,
     )
     worker = GenerationWorker(on_idle=lambda: None)
     loop = asyncio.get_running_loop()
@@ -126,13 +124,15 @@ async def test_cancelled_background_read_delays_next_cycle_but_not_foreground_io
 
 
 @pytest.mark.asyncio
-async def test_inline_store_keeps_calling_thread_in_background_scope(tmp_path: Path) -> None:
-    """后台作用域不会覆盖宿主为自定义 store 选择的 INLINE 契约。"""
+async def test_memory_io_uses_bound_worker_in_background_scope(tmp_path: Path) -> None:
+    """记忆服务将后台读取交给当前维护线程。"""
     service = MemoryService(SQLiteMemoryStore(tmp_path / "memory.db"))
     worker = GenerationWorker(on_idle=lambda: None)
     try:
         with worker.bind():
-            assert await service.run_async_io(threading.get_ident) == threading.get_ident()
+            assert await service.run_async_io(threading.get_ident) == await worker.run(
+                threading.get_ident
+            )
     finally:
         await worker.aclose()
 

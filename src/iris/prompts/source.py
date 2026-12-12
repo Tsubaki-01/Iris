@@ -11,7 +11,6 @@ from typing import Any
 
 from ..exceptions import IrisTemplateError
 from ..utils import TemplateRenderer
-from ..utils.sources import SourceDocument
 
 PROMPT_IDS = (
     "compaction",
@@ -94,10 +93,6 @@ class PromptSnapshot:
 
     root: Path
     renderer: TemplateRenderer
-
-    def source_documents(self) -> tuple[SourceDocument, ...]:
-        """返回本次操作已经冻结的来源；可用不等于全部模板被注入请求。"""
-        return self.renderer.source_documents()
 
     def _template_path(self, prompt_id: str) -> Path:
         try:

@@ -13,8 +13,8 @@ from iris.memory import MemoryService, SQLiteMemoryStore
 from iris.message import LLMRequest, LLMResponse, Msg, TextBlock, ToolUseBlock
 from iris.runtime import RuntimeActivationOutcome
 from iris.runtime._context_projection import project_context_request
-from iris.runtime._request_measurement import measure_request
-from iris.runtime._tool_context import select_tool_context
+from iris.runtime.assembler import select_tool_context
+from iris.runtime.compaction import measure_request
 from iris.tools import ToolRegistry
 
 
